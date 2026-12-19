@@ -92,6 +92,7 @@ ipcMain.handle('tools:check', async () => {
     nvencc: await checkTool(paths.nvencc, ['--version'], /NVEncC[^\r\n]*/i),
     hdr10plus: await checkTool(paths.hdr10plus, ['--version'], /hdr10plus_tool \S+/),
     mkvmerge: await checkTool(paths.mkvmerge, ['--version'], /mkvmerge v\S+/),
+    dovi: await checkTool(paths.dovi, ['--version'], /dovi_tool \S+/),
   };
   if (out.nvencc.ok) {
     const hw = await checkTool(paths.nvencc, ['--check-hw'], null);
@@ -132,6 +133,8 @@ function clientClip(c) {
       width: i.width, height: i.height, dispW: i.dispW, dispH: i.dispH, rotation: i.rotation,
       nFrames: i.nFrames, duration: i.duration, avgFps: i.avgFps, nominalFps: i.nominalFps, colorTransfer: i.colorTransfer,
       isPQ: i.isPQ, isHLG: i.isHLG, hasHdr10Plus: i.hasHdr10Plus && !!c.hdr10plusJson, hdr10plusUnread: i.hasHdr10Plus && !c.hdr10plusJson, bitDepth: i.bitDepth,
+      dvProfile: i.dvProfile || null, dvCompat: i.dvCompat ?? null, hasDolbyVision: !!c.doviRpu,
+      dvUnread: !!i.dvProfile && i.dvProfile !== 5 && !c.doviRpu, dvUnsupported: i.dvProfile === 5,
       videoBitrate: i.videoBitrate, audio: i.audio.map((a) => `${a.codec} ${a.channels}ch`), times: i.times, lastDur: i.lastDur,
     },
     proxy: { url: pathToFileURL(c.proxy.file).href, w: c.proxy.w, h: c.proxy.h, times: c.proxy.times, audio: !!c.proxy.audio },
@@ -194,7 +197,7 @@ ipcMain.handle('export:run', async (_e, { project, settings, outPath }) => {
     clips: project.clips.map((pc) => {
       const c = clipStore.get(pc.file);
       if (!c) throw new Error(`Clip not loaded: ${pc.file}`);
-      return { info: c.info, removed: pc.removed, tracks: pc.tracks, speeds: pc.speeds || [], transIn: pc.transIn || null, rot: pc.rot || 0, hdr10plusJson: c.hdr10plusJson };
+      return { info: c.info, removed: pc.removed, tracks: pc.tracks, speeds: pc.speeds || [], transIn: pc.transIn || null, rot: pc.rot || 0, hdr10plusJson: c.hdr10plusJson, doviRpu: c.doviRpu || null, cache: c.cache || null };
     }),
   };
   // remember the export choices as the new defaults
@@ -202,10 +205,10 @@ ipcMain.handle('export:run', async (_e, { project, settings, outPath }) => {
     ENCODER: settings.encoder, BLUR_STRENGTH: String(settings.blurStrength), BLUR_STYLE: settings.blurStyle,
     BOX_PADDING: String(settings.padPct), OUTPUT_CONTAINER: settings.container, OUTPUT_HEIGHT: String(settings.outHeight),
     BITRATE_MODE: settings.bitrateMode, BITRATE_KBPS: String(settings.bitrateKbps), OUTPUT_DIR: path.dirname(outPath),
-    SLOW_AUDIO: settings.slowAudio || 'stretch', FPS_MODE: settings.fpsMode || 'keep',
+    SLOW_AUDIO: settings.slowAudio || 'stretch', FPS_MODE: settings.fpsMode || 'keep', DV_GENERATE: settings.dvGenerate ? 'on' : 'off',
   });
   paths = config.resolved();
-  const s = { ...settings, nvenccPreset: config.load().NVENCC_PRESET, audioKbps: Number(config.load().AUDIO_BITRATE_KBPS) || 0 };
+  const s = { ...settings, nvenccPreset: config.load().NVENCC_PRESET, audioKbps: Number(config.load().AUDIO_BITRATE_KBPS) || 0, dvMeasureStep: Number(config.load().DV_MEASURE_STEP) || 1 };
   return exportProject(paths, full, s, outPath, (p) => send('export:progress', p));
 });
 ipcMain.handle('export:cancel', () => { proc.cancelAll(); return true; });
