@@ -177,7 +177,8 @@ ipcMain.handle('raw:still', async (_e, { file, frame, grade }) => {
   if (!c || !c.raw) throw new Error('Not a loaded MotionCam RAW clip');
   const out = path.join(c.cache, `grade_preview_${++stillSeq % 4}.png`);
   const r = await clips.rawStill(paths, c, frame, grade, out, { w: c.proxy.w, h: c.proxy.h });
-  return { url: `${pathToFileURL(r.png).href}?t=${Date.now()}`, ms: r.ms };
+  const t = Date.now();
+  return { url: `${pathToFileURL(r.png).href}?t=${t}`, videoUrl: r.mp4 && fs.existsSync(r.mp4) ? `${pathToFileURL(r.mp4).href}?t=${t}` : null, ms: r.ms };
 });
 
 // ---------- tracking ----------
