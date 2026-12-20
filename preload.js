@@ -18,6 +18,7 @@ contextBridge.exposeInMainWorld('api', {
   track: (args) => ipcRenderer.invoke('track:run', args),
   stopTrack: () => ipcRenderer.invoke('track:stop'),
   findFlashes: (file) => ipcRenderer.invoke('clip:findFlashes', { file }),
+  rawStill: (file, frame, grade) => ipcRenderer.invoke('raw:still', { file, frame, grade }),
   onFlashProgress: on('flash:progress'),
   saveExportDialog: (defaultName, container) => ipcRenderer.invoke('dialog:saveExport', { defaultName, container }),
   runExport: (project, settings, outPath) => ipcRenderer.invoke('export:run', { project, settings, outPath }),

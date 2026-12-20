@@ -116,7 +116,8 @@ ipcMain.handle('dialog:pickFolder', async (_e, { title, current }) => {
 ipcMain.handle('dialog:openClips', async () => {
   const r = await dialog.showOpenDialog(win, {
     title: 'Add clips', properties: ['openFile', 'multiSelections'],
-    filters: [{ name: 'Videos', extensions: ['mp4', 'mov', 'mkv', 'm4v', 'hevc', 'MP4', 'MOV'] }, { name: 'All files', extensions: ['*'] }],
+    filters: [{ name: 'Videos and MotionCam RAW', extensions: ['mp4', 'mov', 'mkv', 'm4v', 'hevc', 'mcraw', 'MP4', 'MOV', 'MCRAW'] },
+      { name: 'MotionCam RAW', extensions: ['mcraw', 'MCRAW'] }, { name: 'All files', extensions: ['*'] }],
   });
   return r.canceled ? [] : r.filePaths;
 });
@@ -139,6 +140,7 @@ function clientClip(c) {
     },
     proxy: { url: pathToFileURL(c.proxy.file).href, w: c.proxy.w, h: c.proxy.h, times: c.proxy.times, audio: !!c.proxy.audio },
     wave: readWave(c.wave),
+    raw: c.raw || null, grade: c.grade || null, stab: !!c.stab,
   };
 }
 
@@ -147,12 +149,23 @@ ipcMain.handle('clip:import', (_e, file, opts) => {
   // one import at a time so several big clips don't fight for the GPU/CPU
   const job = importChain.then(async () => {
     const c = await clips.importClip(paths, file, Number(config.load().PROXY_WIDTH) || 960,
-      (p) => send('clip:progress', { file, ...p }), { fresh: !!(opts && opts.fresh) });
+      (p) => send('clip:progress', { file, ...p }), { fresh: !!(opts && opts.fresh), grade: opts && 'grade' in opts ? opts.grade : undefined,
+        stab: opts && 'stab' in opts ? !!opts.stab : undefined });
     clipStore.set(file, c);
     return clientClip(c);
   });
   importChain = job.catch(() => {});
   return job.catch((e) => { log.error(`Import failed for ${file}: ${e.message}`); throw e; });
+});
+
+// ---------- raw clips: the Grade panel's preview ----------
+let stillSeq = 0;
+ipcMain.handle('raw:still', async (_e, { file, frame, grade }) => {
+  const c = clipStore.get(file);
+  if (!c || !c.raw) throw new Error('Not a loaded MotionCam RAW clip');
+  const out = path.join(c.cache, `grade_preview_${++stillSeq % 4}.png`);
+  const r = await clips.rawStill(paths, c, frame, grade, out, { w: c.proxy.w, h: c.proxy.h });
+  return { url: `${pathToFileURL(r.png).href}?t=${Date.now()}`, ms: r.ms };
 });
 
 // ---------- tracking ----------
@@ -197,13 +210,13 @@ ipcMain.handle('export:run', async (_e, { project, settings, outPath }) => {
     clips: project.clips.map((pc) => {
       const c = clipStore.get(pc.file);
       if (!c) throw new Error(`Clip not loaded: ${pc.file}`);
-      return { info: c.info, removed: pc.removed, tracks: pc.tracks, speeds: pc.speeds || [], transIn: pc.transIn || null, rot: pc.rot || 0, hdr10plusJson: c.hdr10plusJson, doviRpu: c.doviRpu || null, cache: c.cache || null };
+      return { info: c.info, removed: pc.removed, tracks: pc.tracks, speeds: pc.speeds || [], transIn: pc.transIn || null, rot: pc.rot || 0, crop: pc.crop || null, hdr10plusJson: c.hdr10plusJson, doviRpu: c.doviRpu || null, cache: c.cache || null };
     }),
   };
   // remember the export choices as the new defaults
   config.save({
     ENCODER: settings.encoder, BLUR_STRENGTH: String(settings.blurStrength), BLUR_STYLE: settings.blurStyle,
-    BOX_PADDING: String(settings.padPct), OUTPUT_CONTAINER: settings.container, OUTPUT_HEIGHT: String(settings.outHeight),
+    BOX_PADDING: String(settings.padPct), OUTPUT_CONTAINER: settings.container, OUTPUT_HEIGHT: String(settings.outHeight), OUTPUT_CUSTOM_W: String(settings.outW || ''), OUTPUT_CUSTOM_H: String(settings.outH || ''), TRIM_BARS: settings.trimBars ? 'on' : 'off',
     BITRATE_MODE: settings.bitrateMode, BITRATE_KBPS: String(settings.bitrateKbps), OUTPUT_DIR: path.dirname(outPath),
     SLOW_AUDIO: settings.slowAudio || 'stretch', FPS_MODE: settings.fpsMode || 'keep', DV_GENERATE: settings.dvGenerate ? 'on' : 'off',
   });
