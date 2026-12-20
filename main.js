@@ -158,6 +158,18 @@ ipcMain.handle('clip:import', (_e, file, opts) => {
   return job.catch((e) => { log.error(`Import failed for ${file}: ${e.message}`); throw e; });
 });
 
+// ---------- a removed clip's saved data ----------
+ipcMain.handle('clip:cacheSize', (_e, files) => {
+  const le = Number(config.load().PROXY_WIDTH) || 960, out = {};
+  for (const f of files || []) out[f] = clips.cacheBytes(paths, f, le);
+  return out;
+});
+ipcMain.handle('clip:deleteCache', (_e, file) => {
+  // (the window only asks for clips that finished loading, so nothing is writing into these folders)
+  clipStore.delete(file);
+  return clips.deleteCache(paths, file, Number(config.load().PROXY_WIDTH) || 960);
+});
+
 // ---------- raw clips: the Grade panel's preview ----------
 let stillSeq = 0;
 ipcMain.handle('raw:still', async (_e, { file, frame, grade }) => {
@@ -210,7 +222,7 @@ ipcMain.handle('export:run', async (_e, { project, settings, outPath }) => {
     clips: project.clips.map((pc) => {
       const c = clipStore.get(pc.file);
       if (!c) throw new Error(`Clip not loaded: ${pc.file}`);
-      return { info: c.info, removed: pc.removed, tracks: pc.tracks, speeds: pc.speeds || [], transIn: pc.transIn || null, rot: pc.rot || 0, crop: pc.crop || null, hdr10plusJson: c.hdr10plusJson, doviRpu: c.doviRpu || null, cache: c.cache || null };
+      return { info: c.info, removed: pc.removed, tracks: pc.tracks, speeds: pc.speeds || [], transIn: pc.transIn || null, rot: pc.rot || 0, crop: pc.crop || null, zooms: Array.isArray(pc.zooms) ? pc.zooms : [], hdr10plusJson: c.hdr10plusJson, doviRpu: c.doviRpu || null, cache: c.cache || null };
     }),
   };
   // remember the export choices as the new defaults
