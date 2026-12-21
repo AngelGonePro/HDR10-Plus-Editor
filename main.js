@@ -232,6 +232,7 @@ ipcMain.handle('export:run', async (_e, { project, settings, outPath }) => {
     BOX_PADDING: String(settings.padPct), OUTPUT_CONTAINER: settings.container, OUTPUT_HEIGHT: String(settings.outHeight), OUTPUT_CUSTOM_W: String(settings.outW || ''), OUTPUT_CUSTOM_H: String(settings.outH || ''), TRIM_BARS: settings.trimBars ? 'on' : 'off',
     BITRATE_MODE: settings.bitrateMode, BITRATE_KBPS: String(settings.bitrateKbps), OUTPUT_DIR: path.dirname(outPath),
     SLOW_AUDIO: settings.slowAudio || 'stretch', FPS_MODE: settings.fpsMode || 'keep', DV_GENERATE: settings.dvGenerate ? 'on' : 'off',
+    HDR10PLUS_KEEP: settings.h10Keep === false ? 'off' : 'on', HDR10PLUS_GENERATE: settings.h10Generate ? 'on' : 'off',
   });
   paths = config.resolved();
   const s = { ...settings, nvenccPreset: config.load().NVENCC_PRESET, audioKbps: Number(config.load().AUDIO_BITRATE_KBPS) || 0, dvMeasureStep: Number(config.load().DV_MEASURE_STEP) || 1 };
