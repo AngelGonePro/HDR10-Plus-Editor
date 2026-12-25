@@ -401,6 +401,109 @@ const CFA_MAP = { rggb: [0, 1, 1, 2], bggr: [2, 1, 1, 0], grbg: [1, 0, 2, 1], gb
 // ---------------------------------------------------------------- one frame
 // fp: { cfa, black[4], white, gains[3], M[9], grade (see toneCurve), sharpen, chromaDenoise }
 // Returns { Y: Uint16Array W*H, U, V: Uint16Array (W/2*H/2) } limited-range 10-bit BT.2020nc PQ.
+// Dehaze ("dark channel prior", He et al. 2009, the usual method behind photo editors' Dehaze).
+// Haze adds a veil of scattered light (the airlight A, with its own colour: grey, peach...) on top of
+// the picture, more where the scene is further away: seen = picture * t + A * (1 - t). In a clear
+// picture almost every area has something dark in some colour channel (shadows, foliage, saturated
+// colours); where even the darkest channel is lifted, that lift is the veil. Worked out on a grid
+// of block averages in scene light (after the colour matrix and exposure, before the tone curve),
+// so noise doesn't count as haze:
+//   - A: the colour of the haziest blocks (the 0.5 % with the highest darkest channel), luminance
+//     at least the 95 % block level, so a single white object isn't taken for it
+//   - per block: darkest channel relative to A, the lowest of its 3x3 neighbours (a dark wire or
+//     leaf counts for its area), smoothed (two 5x5 box passes) so there are no blotches or halos
+//   - refined with a guided filter on the picture's brightness (edges stay sharp, no halos)
+//   - t = 1 - amount * that; never below 0.3 (no extreme stretching of what is left)
+// Half of the haze's tint is removed; per pixel, never more than 85 % of a channel.
+// amount 0..0.85 (slider 0..100 %). Returns { t, A, gw, gh, bs } for bilinear sampling per pixel.
+function dehazeMap(R, G, B, W, H, M, K, amount, work) {
+  const bs = Math.max(8, Math.round(W / 240)), gw = Math.ceil(W / bs), gh = Math.ceil(H / bs), n = gw * gh;
+  const need = (k, T, len) => (work[k] && work[k].length === len ? work[k] : (work[k] = new T(len)));
+  const br = need('dhR', Float32Array, n), bg = need('dhG', Float32Array, n), bb = need('dhB', Float32Array, n);
+  for (let by = 0; by < gh; by++) for (let bx = 0; bx < gw; bx++) {
+    let sr = 0, sg = 0, sb = 0, c = 0;
+    const y1 = Math.min(H, (by + 1) * bs), x1 = Math.min(W, (bx + 1) * bs);
+    for (let y = by * bs; y < y1; y += 2) for (let x = bx * bs; x < x1; x += 2) { const i = y * W + x; sr += R[i]; sg += G[i]; sb += B[i]; c++; }
+    sr /= c; sg /= c; sb /= c;
+    const j = by * gw + bx;
+    br[j] = (M[0] * sr + M[1] * sg + M[2] * sb) * K;
+    bg[j] = (M[3] * sr + M[4] * sg + M[5] * sb) * K;
+    bb[j] = (M[6] * sr + M[7] * sg + M[8] * sb) * K;
+  }
+  // airlight
+  const dk = need('dhD', Float32Array, n), Yb = need('dhY', Float32Array, n);
+  for (let j = 0; j < n; j++) { dk[j] = Math.max(0, Math.min(br[j], bg[j], bb[j])); Yb[j] = LUMA[0] * br[j] + LUMA[1] * bg[j] + LUMA[2] * bb[j]; }
+  const order = Array.from({ length: n }, (_, j) => j).sort((a, b) => dk[b] - dk[a]);
+  const top = Math.max(1, Math.round(n * 0.005));
+  let ar = 0, ag = 0, ab = 0;
+  for (let k = 0; k < top; k++) { const j = order[k]; ar += br[j]; ag += bg[j]; ab += bb[j]; }
+  ar /= top; ag /= top; ab /= top;
+  const ys = Float32Array.from(Yb).sort(), y95 = ys[Math.min(n - 1, Math.floor(n * 0.95))];
+  const ya = LUMA[0] * ar + LUMA[1] * ag + LUMA[2] * ab;
+  if (!(ya > 1e-6)) return null;
+  if (ya < y95) { const k = y95 / ya; ar *= k; ag *= k; ab *= k; }
+  // half of the haze's own tint is removed (all of a strong peach or orange glow would turn the rest teal)
+  const yA = LUMA[0] * ar + LUMA[1] * ag + LUMA[2] * ab;
+  ar = yA + (ar - yA) * 0.5; ag = yA + (ag - yA) * 0.5; ab = yA + (ab - yA) * 0.5;
+  const A = [Math.max(ar, 1e-6), Math.max(ag, 1e-6), Math.max(ab, 1e-6)];
+  // darkest channel relative to A, 3x3 minimum, smoothed
+  for (let j = 0; j < n; j++) dk[j] = Math.max(0, Math.min(1, Math.min(br[j] / A[0], bg[j] / A[1], bb[j] / A[2])));
+  const t = need('dhT', Float32Array, n), tmp = need('dhTmp', Float32Array, n);
+  for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) {
+    let m = 1;
+    for (let dy = -1; dy <= 1; dy++) { const yy = Math.min(gh - 1, Math.max(0, y + dy)); for (let dx = -1; dx <= 1; dx++) { const v = dk[yy * gw + Math.min(gw - 1, Math.max(0, x + dx))]; if (v < m) m = v; } }
+    t[y * gw + x] = m;
+  }
+  const box = (src, dst) => {
+    for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) {
+      let s = 0, c = 0;
+      for (let dy = -2; dy <= 2; dy++) { const yy = y + dy; if (yy < 0 || yy >= gh) continue; for (let dx = -2; dx <= 2; dx++) { const xx = x + dx; if (xx < 0 || xx >= gw) continue; s += src[yy * gw + xx]; c++; } }
+      dst[y * gw + x] = s / c;
+    }
+  };
+  box(t, tmp); box(tmp, t);
+  // refined at quarter resolution with a guided filter (He et al. 2010) on the picture's brightness, so the
+  // haze map follows edges (horizon, branches, the edge of a screen) instead of glowing past them
+  const q = 4, qw = Math.ceil(W / q), qh = Math.ceil(H / q), qn = qw * qh;
+  const ly0 = (LUMA[0] * M[0] + LUMA[1] * M[3] + LUMA[2] * M[6]) * K, ly1 = (LUMA[0] * M[1] + LUMA[1] * M[4] + LUMA[2] * M[7]) * K, ly2 = (LUMA[0] * M[2] + LUMA[1] * M[5] + LUMA[2] * M[8]) * K;
+  const I = need('dhI', Float32Array, qn), P = need('dhP', Float32Array, qn);
+  for (let y = 0; y < qh; y++) for (let x = 0; x < qw; x++) {
+    let s0 = 0, c = 0;
+    const y1 = Math.min(H, (y + 1) * q), x1 = Math.min(W, (x + 1) * q);
+    for (let yy = y * q; yy < y1; yy += 2) for (let xx = x * q; xx < x1; xx += 2) { const i = yy * W + xx; s0 += ly0 * R[i] + ly1 * G[i] + ly2 * B[i]; c++; }
+    const j = y * qw + x;
+    I[j] = pqFast(Math.max(0, s0 / c));
+    // the block map, bilinear
+    const gx = Math.min(gw - 1.001, Math.max(0, ((x + 0.5) * q) / bs - 0.5)), gy = Math.min(gh - 1.001, Math.max(0, ((y + 0.5) * q) / bs - 0.5));
+    const x0 = gx | 0, y0 = gy | 0, fx = gx - x0, fy = gy - y0, k0 = y0 * gw + x0;
+    P[j] = (t[k0] * (1 - fx) + t[k0 + 1] * fx) * (1 - fy) + (t[k0 + gw] * (1 - fx) + t[k0 + gw + 1] * fx) * fy;
+  }
+  const r = Math.max(4, Math.round(qw / 60)), eps = 2e-4;
+  const boxF = (src, dst) => {   // mean over (2r+1)^2, via a summed-area table
+    const S = need('dhS', Float64Array, (qw + 1) * (qh + 1));
+    for (let x = 0; x <= qw; x++) S[x] = 0;
+    for (let y = 0; y < qh; y++) { let row = 0; S[(y + 1) * (qw + 1)] = 0; for (let x = 0; x < qw; x++) { row += src[y * qw + x]; S[(y + 1) * (qw + 1) + x + 1] = S[y * (qw + 1) + x + 1] + row; } }
+    for (let y = 0; y < qh; y++) {
+      const ya = Math.max(0, y - r), yb = Math.min(qh, y + r + 1);
+      for (let x = 0; x < qw; x++) {
+        const xa = Math.max(0, x - r), xb = Math.min(qw, x + r + 1);
+        dst[y * qw + x] = (S[yb * (qw + 1) + xb] - S[ya * (qw + 1) + xb] - S[yb * (qw + 1) + xa] + S[ya * (qw + 1) + xa]) / ((yb - ya) * (xb - xa));
+      }
+    }
+  };
+  const mI = need('dhmI', Float32Array, qn), mP = need('dhmP', Float32Array, qn), mIP = need('dhmIP', Float32Array, qn), mII = need('dhmII', Float32Array, qn), tq = need('dhTq', Float32Array, qn);
+  for (let j = 0; j < qn; j++) tq[j] = I[j] * P[j];
+  boxF(I, mI); boxF(P, mP); boxF(tq, mIP);
+  for (let j = 0; j < qn; j++) tq[j] = I[j] * I[j];
+  boxF(tq, mII);
+  // a, b per pixel (into mIP, mII), then their means
+  for (let j = 0; j < qn; j++) { const va = mII[j] - mI[j] * mI[j], cv = mIP[j] - mI[j] * mP[j], a2 = cv / (va + eps); mIP[j] = a2; mII[j] = mP[j] - a2 * mI[j]; }
+  boxF(mIP, mI); boxF(mII, mP);
+  const out = need('dhOut', Float32Array, qn);
+  for (let j = 0; j < qn; j++) { const d = Math.max(0, Math.min(1, mI[j] * I[j] + mP[j])); out[j] = Math.max(0.3, 1 - amount * d); }
+  return { t: out, A, gw: qw, gh: qh, bs: q };
+}
+
 function developFrame(bayer, W0, H0, fp, work = {}) {
   const W = W0 & ~1, H = H0 & ~1, N = W * H;
   const need = (k, T, n) => (work[k] && work[k].length === n ? work[k] : (work[k] = new T(n)));
@@ -442,6 +545,8 @@ function developFrame(bayer, W0, H0, fp, work = {}) {
   const iG0 = 1 / fp.gains[0], iG1 = 1 / fp.gains[1], iG2 = 1 / fp.gains[2];
   const TT = toneTable(g);
   const W2 = W / 2, H2 = H / 2;
+  // dehaze (the Grade panel's Dehaze slider): see dehazeMap below
+  const DH = fp.dehaze > 0 ? dehazeMap(R, G, B, W, H, M, K, 0.85 * fp.dehaze, work) : null;
   const lsum = need('lsum', Float32Array, W2 * H2 * 3); lsum.fill(0);
   let cll = 0, fallSum = 0;
   for (let y = 0; y < H; y++) {
@@ -470,6 +575,19 @@ function developFrame(bayer, W0, H0, fp, work = {}) {
       let R2 = (M[0] * r + M[1] * gg + M[2] * b) * K;
       let G2 = (M[3] * r + M[4] * gg + M[5] * b) * K;
       let B2 = (M[6] * r + M[7] * gg + M[8] * b) * K;
+      if (DH) {
+        // haze model: seen = picture * t + airlight * (1 - t)  ->  picture = (seen - airlight * (1 - t)) / t
+        const gx = Math.min(DH.gw - 1.001, Math.max(0, (x + 0.5) / DH.bs - 0.5)), gy = Math.min(DH.gh - 1.001, Math.max(0, (y + 0.5) / DH.bs - 0.5));
+        const x0 = gx | 0, y0 = gy | 0, fx = gx - x0, fy = gy - y0, j0 = y0 * DH.gw + x0;
+        const T = DH.t;
+        const t = (T[j0] * (1 - fx) + T[j0 + 1] * fx) * (1 - fy) + (T[j0 + DH.gw] * (1 - fx) + T[j0 + DH.gw + 1] * fx) * fy;
+        const it = 1 / t, h = 1 - t;
+        // never more than 85 % of a channel taken away: dark areas next to haze keep their colour
+        const sr = DH.A[0] * h, sg = DH.A[1] * h, sb = DH.A[2] * h;
+        R2 = (R2 - (R2 > 0 ? Math.min(sr, 0.85 * R2) : 0)) * it;
+        G2 = (G2 - (G2 > 0 ? Math.min(sg, 0.85 * G2) : 0)) * it;
+        B2 = (B2 - (B2 > 0 ? Math.min(sb, 0.85 * B2) : 0)) * it;
+      }
       let Y = LUMA[0] * R2 + LUMA[1] * G2 + LUMA[2] * B2;
       if (!(Y > 0)) { R2 = G2 = B2 = Y = 0; }
       // out of the BT.2020 gamut: toward grey at the same luminance (keeps hue). Done on the 2x2 block averages

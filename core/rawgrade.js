@@ -251,6 +251,8 @@ function frameParams(plan, cam, meta, i, manual = MANUAL_ZERO) {
     },
     sharpen: plan.noise.sharpen, sharpenThreshold: plan.noise.sharpenThreshold, chromaDenoise: plan.noise.chromaDenoise,
     chromaRadius: plan.noise.chromaRadius || 0,
+    // Dehaze slider 0..1 (0 = off)
+    dehaze: Math.max(0, Math.min(1, Number(man.dehaze) || 0)),
   };
 }
 

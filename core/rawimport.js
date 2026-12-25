@@ -192,7 +192,9 @@ async function develop(paths, file, dir, { manual = null, settings = {}, stabili
     const man = { ...grade.MANUAL_ZERO, ...(manual || {}) };
     const st = { crop: Number(stabSettings.crop) > 0.5 && Number(stabSettings.crop) < 1 ? Number(stabSettings.crop) : 0.9, smooth: Number(stabSettings.smooth) > 0 ? Number(stabSettings.smooth) : 0.5 };
     const stab = stabilize ? await makeStab(clip, file, dir, st, pool, onProgress) : null;
-    const master = path.join(dir, `master_${hash({ v: RAW_VERSION, f: fileKey(file), settings, man, stab: stab && stab.ok ? { st, s: STAB_VERSION } : null })}.mkv`);
+    // (a Dehaze of 0 leaves the key as it was before the slider existed: no re-development)
+    const manKey = { ...man }; if (!(Number(manKey.dehaze) > 0)) delete manKey.dehaze;
+    const master = path.join(dir, `master_${hash({ v: RAW_VERSION, f: fileKey(file), settings, man: manKey, stab: stab && stab.ok ? { st, s: STAB_VERSION } : null })}.mkv`);
     const infoFile = master.replace(/\.mkv$/, '.json');
     const stabOut = stab ? { ok: stab.ok, noData: !!stab.noData, still: !!stab.still, reason: stab.reason || null, outW: stab.outW || null, outH: stab.outH || null,
       fit: stab.cal && Number.isFinite(stab.cal.r2) ? Math.round(stab.cal.r2 * 100) / 100 : null } : null;

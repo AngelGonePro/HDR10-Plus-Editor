@@ -247,6 +247,8 @@ function frameSize(sizes, outHeight, customW, customH, trimBars = false) {
 // A clip's zooms: [{ id, start, end, ramp, keys: { [frame]: { cx, cy, z } } }]
 //   start / end: source frames (end null = to the clip's end). From `start` the picture zooms in over `ramp`
 //   seconds; it zooms back out over `ramp` seconds so that `end` shows the whole picture again.
+//   ramp -1 = "until the end": it keeps zooming in the whole time, reaching full zoom on its last frame
+//   (`end`, or the clip's last frame), then (with an end) cuts back to the whole picture.
 //   keys: where the zoom points (centre cx, cy in 0..1 of the cropped, turned picture) and how far (z >= 1); the
 //   zoom glides between keys (eased), and holds the first / last key before / after them.
 // zoomAt -> { x, y, w, h } (0..1 of the cropped, turned picture; w = h = 1/z) or null where nothing is zoomed.
@@ -281,14 +283,15 @@ function zoomAt(zooms, f, fps, nFrames) {
   const tgt = zoomBox(zoomKeyAt(zm, f));
   // ramps in and out (shorter when the zoom itself is short); the zoom-out ends exactly on `end` only when the
   // zoom has an end (null = holds to the clip's end)
-  let R = Math.round(Math.max(0, Number(zm.ramp) || 0) * (fps || 30));
   const hasEnd = !(zm.end === null || zm.end === undefined);
-  R = Math.min(R, hasEnd ? Math.floor(len / 2) : len);
+  const whole = Number(zm.ramp) < 0;
+  let R = whole ? len : Math.round(Math.max(0, Number(zm.ramp) || 0) * (fps || 30));
+  if (!whole) R = Math.min(R, hasEnd ? Math.floor(len / 2) : len);
   let e = 1;
   if (R > 0) {
     if (f - zm.start < R) e = Math.min(e, ease((f - zm.start) / R));
-    if (hasEnd && end - f < R) e = Math.min(e, ease((end - f) / R));
-  } else if (hasEnd && f === end && len > 0) e = 0;
+    if (hasEnd && !whole && end - f < R) e = Math.min(e, ease((end - f) / R));
+  } else if (hasEnd && !whole && f === end && len > 0) e = 0;
   if (e >= 1) return tgt.w < 1 - 1e-9 ? tgt : null;
   if (e <= 0) return null;
   // zoom about the point that stays still (the box grows from the whole picture to the target without sliding)

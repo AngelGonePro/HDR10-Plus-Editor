@@ -146,20 +146,27 @@ async function zoomFeed(paths, { args, rawW, rawH, boxes, fitW, fitH, outW, outH
       if (onFrame) onFrame(nextOut);
     }
   };
-  let pending = Buffer.alloc(0), writing = Promise.resolve();
+  // Each decoded frame is copied once, piece by piece as ffmpeg sends it, into its own buffer, which is then
+  // handed to a thread. (Gluing every ~64 KB piece onto the bytes received so far copied gigabytes per 4K frame
+  // on the app's main process: slow, and Windows showed the app as "Not responding".)
+  let writing = Promise.resolve(), frameBuf = null, frameU8 = null, fill = 0;
+  const dispatch = (ab) => {
+    const k = nextIn++;
+    const b = boxes[k] || null;
+    const box = b ? { x: b.x * rawW, y: b.y * rawH, w: b.w * rawW, h: b.h * rawH } : { x: 0, y: 0, w: rawW, h: rawH };
+    inflight++;
+    workers[rr++ % n].postMessage({ id: k, buf: new (tenBit ? Uint16Array : Uint8Array)(ab), W: rawW, H: rawH, bits: tenBit ? 10 : 8, box, fw: fitW, fh: fitH, ow: outW, oh: outH, px, py }, [ab]);
+    waiters.set(k, () => { writing = writing.then(writeOut).catch(fail); });
+    if (inflight >= n * 2) ff.child.stdout.pause();
+  };
   ff.child.stdout.on('data', (chunk) => {
-    pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
-    while (pending.length >= frameBytes) {
-      const fb = Buffer.from(pending.subarray(0, frameBytes));   // its own memory, handed to the thread
-      pending = pending.subarray(frameBytes);
-      const k = nextIn++;
-      const b = boxes[k] || null;
-      const box = b ? { x: b.x * rawW, y: b.y * rawH, w: b.w * rawW, h: b.h * rawH } : { x: 0, y: 0, w: rawW, h: rawH };
-      inflight++;
-      const ab = fb.buffer.slice(fb.byteOffset, fb.byteOffset + fb.byteLength);
-      workers[rr++ % n].postMessage({ id: k, buf: new (tenBit ? Uint16Array : Uint8Array)(ab), W: rawW, H: rawH, bits: tenBit ? 10 : 8, box, fw: fitW, fh: fitH, ow: outW, oh: outH, px, py }, [ab]);
-      waiters.set(k, () => { writing = writing.then(writeOut).catch(fail); });
-      if (inflight >= n * 2) ff.child.stdout.pause();
+    let off = 0;
+    while (off < chunk.length) {
+      if (!frameBuf) { frameBuf = new ArrayBuffer(frameBytes); frameU8 = new Uint8Array(frameBuf); fill = 0; }
+      const take = Math.min(frameBytes - fill, chunk.length - off);
+      frameU8.set(chunk.subarray(off, off + take), fill);
+      fill += take; off += take;
+      if (fill === frameBytes) { const ab = frameBuf; frameBuf = null; frameU8 = null; dispatch(ab); }
     }
   });
   sink.on('error', (e) => fail(e));
@@ -169,7 +176,7 @@ async function zoomFeed(paths, { args, rawW, rawH, boxes, fitW, fitH, outW, outH
     await writing;
     if (failed) throw failed;
     if (nextOut !== nextIn) throw new Error(`Zoom: ${nextOut} of ${nextIn} frames written`);
-    if (pending.length) log.warn(`Zoom: ${pending.length} bytes left over after the last whole frame`);
+    if (fill) log.warn(`Zoom: ${fill} bytes left over after the last whole frame`);
   } catch (e) { throw failed || e; } finally {
     workers.forEach((w) => w.terminate());
     try { sink.end(); } catch (_) { /* closed */ }
