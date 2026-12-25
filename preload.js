@@ -33,5 +33,8 @@ contextBridge.exposeInMainWorld('api', {
   onClipProgress: on('clip:progress'),
   onTrackBoxes: on('track:boxes'),
   onExportProgress: on('export:progress'),
+  transitionPreview: (project, settings) => ipcRenderer.invoke('transition:preview', { project, settings }),
+  transitionQuick: (sides, trans) => ipcRenderer.invoke('transition:quick', { sides, trans }),
+  onTransitionProgress: on('transition:progress'),
   onLog: on('log:line'),
 });

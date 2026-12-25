@@ -7,6 +7,7 @@ const { pathToFileURL } = require('url');
 const config = require('./core/config');
 const log = require('./core/log');
 const proc = require('./core/proc');
+const proxy = require('./core/proxy');
 const clips = require('./core/clips');
 const { Worker } = require('worker_threads');
 const flashes = require('./core/flashes');
@@ -218,14 +219,19 @@ ipcMain.handle('dialog:saveExport', async (_e, { defaultName, container }) => {
   return r.canceled ? null : r.filePath;
 });
 
-ipcMain.handle('export:run', async (_e, { project, settings, outPath }) => {
-  const full = {
+// the renderer's project -> the clips the export works on
+function fullProject(project) {
+  return {
     clips: project.clips.map((pc) => {
       const c = clipStore.get(pc.file);
       if (!c) throw new Error(`Clip not loaded: ${pc.file}`);
       return { info: c.info, removed: pc.removed, tracks: pc.tracks, speeds: pc.speeds || [], transIn: pc.transIn || null, rot: pc.rot || 0, crop: pc.crop || null, zooms: Array.isArray(pc.zooms) ? pc.zooms : [], hdr10plusJson: c.hdr10plusJson, doviRpu: c.doviRpu || null, cache: c.cache || null };
     }),
   };
+}
+
+ipcMain.handle('export:run', async (_e, { project, settings, outPath }) => {
+  const full = fullProject(project);
   // remember the export choices as the new defaults
   config.save({
     ENCODER: settings.encoder, BLUR_STRENGTH: String(settings.blurStrength), BLUR_STYLE: settings.blurStyle,
@@ -239,6 +245,89 @@ ipcMain.handle('export:run', async (_e, { project, settings, outPath }) => {
   return exportProject(paths, full, s, outPath, (p) => send('export:progress', p));
 });
 ipcMain.handle('export:cancel', () => { proc.cancelAll(); return true; });
+
+// ---------- transition preview ----------
+// The stretch around one transition (the end of one clip, the transition, the start of
+// the next: project = those two clips, already cut down to that stretch by the
+// renderer), rendered by the real export - same grade, blur, crop, zoom, slow motion and
+// transition as the final video - at 720p, then made into a preview video (tone-mapped
+// like the clip previews, with sound). Kept by a hash of everything that goes into it.
+// Quick transition preview: from the clips' preview videos, in a worker thread (core/quickworker.js), a second
+// or two; crop, zoom over time, turning, cuts, slow motion and the transition as the editor shows them.
+// sides: [{ file (the clip), rot, frames: [{ f, d, b }] }] from the renderer. Kept by a hash.
+ipcMain.handle('transition:quick', async (_e, { sides, trans }) => {
+  const full = sides.map((s) => {
+    const c = clipStore.get(s.file);
+    if (!c || !c.proxy) throw new Error(`Clip not loaded: ${s.file}`);
+    return { file: c.proxy.file, times: c.proxy.times, w: c.proxy.w, h: c.proxy.h, rot: s.rot || 0, frames: s.frames, hdr: !!(c.info.isPQ || c.info.isHLG) };
+  });
+  const key = require('crypto').createHash('sha1').update(JSON.stringify({ v: 1, full: full.map((x) => ({ ...x, times: undefined, mt: fs.statSync(x.file).mtimeMs })), trans })).digest('hex').slice(0, 16);
+  const dir = path.join(paths.workDir, 'transitions');
+  fs.mkdirSync(dir, { recursive: true });
+  const out = path.join(dir, `q_${key}.mp4`), meta = out + '.json';
+  if (fs.existsSync(out) && fs.existsSync(meta)) return { url: `${pathToFileURL(out).href}?k=${key}`, ...JSON.parse(fs.readFileSync(meta, 'utf8')), cached: true };
+  const { Worker } = require('worker_threads');
+  const tmp = out + '.part.mp4';
+  const r = await new Promise((resolve, reject) => {
+    const w = new Worker(path.join(__dirname, 'core', 'quickworker.js'), { workerData: { ffmpeg: paths.ffmpeg, out: tmp, fps: 30, width: 640, trans: trans || null, sides: full, tags: full[0].hdr ? proxy.PREVIEW_TAGS : [] } });
+    w.on('message', (m) => {
+      if (m.progress !== undefined) send('transition:progress', { stage: 'Making the quick preview', overall: m.progress });
+      else if (m.error) reject(new Error(m.error));
+      else if (m.done) resolve(m);
+    });
+    w.on('error', reject);
+    w.on('exit', (code) => { if (code) reject(new Error(`quick preview stopped (${code})`)); });
+  });
+  fs.renameSync(tmp, out);
+  const info = { secs: r.secs, band: r.band };
+  fs.writeFileSync(meta, JSON.stringify(info));
+  log.info(`Quick transition preview: ${full.map((x) => path.basename(x.file)).join(' -> ')}, ${r.secs.toFixed(1)} s at ${r.size.join('x')}, made in ${(r.ms / 1000).toFixed(1)} s`);
+  return { url: `${pathToFileURL(out).href}?k=${key}`, ...info, cached: false };
+});
+
+// One render at a time; a request still waiting when a newer one comes is dropped
+// (answered { stale: true }), so clicking through lengths doesn't queue up renders.
+let tpChain = Promise.resolve(), tpLatest = 0;
+ipcMain.handle('transition:preview', (_e, args) => {
+  const id = ++tpLatest;
+  const run = tpChain.then(() => (id === tpLatest ? makeTransitionPreview(args) : { stale: true }));
+  tpChain = run.catch(() => {});
+  return run;
+});
+async function makeTransitionPreview({ project, settings }) {
+  const s0 = settings || {};
+  const custom = Number(s0.outHeight) === -1 && s0.outW > 0 && s0.outH > 0;
+  const k = custom ? 720 / Math.min(s0.outW, s0.outH) : 1;
+  const ev = (n) => Math.max(2, Math.round(n / 2) * 2);
+  const s = {
+    ...s0, outHeight: custom ? -1 : 720, outW: custom ? ev(s0.outW * k) : 0, outH: custom ? ev(s0.outH * k) : 0,
+    container: 'mp4', bitrateMode: 'fixed', bitrateKbps: 8000, dvGenerate: false, h10Generate: false, h10Keep: false,
+    nvenccPreset: config.load().NVENCC_PRESET, audioKbps: 160, dvMeasureStep: 4,
+  };
+  const full = fullProject(project);
+  const key = require('crypto').createHash('sha1').update(JSON.stringify({ v: 1, project, s: { ...s, nvenccPreset: undefined }, mt: full.clips.map((c) => c.info.path + ':' + (c.cache || '')) })).digest('hex').slice(0, 16);
+  const dir = path.join(paths.workDir, 'transitions');
+  fs.mkdirSync(dir, { recursive: true });
+  const out = path.join(dir, `t_${key}.mp4`);
+  const url = () => ({ url: `${pathToFileURL(out).href}?k=${key}`, cached: true });
+  if (fs.existsSync(out)) return url();
+  const hdrOut = path.join(dir, `t_${key}_hdr.mp4`);
+  try {
+    log.info(`Transition preview: ${full.clips.map((c) => path.basename(c.info.path)).join(' -> ')} (${full.clips[1].transIn ? `${full.clips[1].transIn.type}, ${full.clips[1].transIn.dur} s` : 'no transition'})`);
+    await exportProject(paths, full, s, hdrOut, (p) => send('transition:progress', { ...p, stage: p.stage || 'Rendering' }));
+    send('transition:progress', { stage: 'Making the preview', overall: 0.99 });
+    const ref = full.clips[0].info;
+    const hdr = !!(ref.isPQ || ref.isHLG);
+    const tmp = out + '.part.mp4';
+    await proc.run(paths.ffmpeg, ['-hide_banner', '-nostdin', '-y', '-i', hdrOut, '-map', '0:v:0', '-map', '0:a:0?',
+      '-vf', proxy.tonemapChain(ref), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-g', '12', '-bf', '0', '-pix_fmt', 'yuv420p',
+      ...(hdr ? proxy.PREVIEW_TAGS : []), '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', tmp]);
+    fs.renameSync(tmp, out);
+    return { ...url(), cached: false };
+  } finally {
+    try { fs.unlinkSync(hdrOut); } catch { /* gone */ }
+  }
+}
 
 // ---------- session ----------
 const sessionFile = () => path.join(app.getPath('userData'), 'session.json');
