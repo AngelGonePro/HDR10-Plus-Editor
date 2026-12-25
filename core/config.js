@@ -38,6 +38,9 @@ const DEFAULTS = {
   HWACCEL: IS_WIN ? 'cuda' : 'none', // ffmpeg -hwaccel value for decoding: cuda | d3d11va | auto | none
   ENCODER: 'nvencc', // nvencc (GPU) | x265 (CPU)
   NVENCC_PRESET: 'quality', // NVEncC -u: performance | default | quality | P1..P7
+  EXPORT_10BIT: 'on', // on = always encode 10-bit (Main10), also from 8-bit sources | off = 8-bit sources stay 8-bit
+  CLEANUP: 'auto', // auto = remove compression blocks of 8-bit sources, keeping faint detail | on | off
+  DEBAND: 'off', // off = the source as it is | auto (mild for 8-bit sources) | mild | strong: smooth compression blocks (also removes faint fine lines)
   WORK_DIR: '', // empty = <system temp>/hdr-clip-editor
   OUTPUT_DIR: '', // empty = folder of the first clip
   PROXY_WIDTH: '960', // preview + tracking resolution (long edge for portrait)
@@ -68,10 +71,11 @@ const DEFAULTS = {
   MCRAW_SHADOW_CONTRAST: '1.14', // MotionCam RAW import: contrast below mid-grey (1 = as measured; 1.14 = deeper shadows, no washed-out look)
   MCRAW_BRIGHTNESS_EV: '-0.2', // MotionCam RAW import: overall brightness of the automatic grade, in stops
   MCRAW_VIBRANCE: '0.12', // MotionCam RAW import: automatic vibrance (pale colours a little richer, skin left alone); 0 = off
-  MCRAW_EXPORT_BPP: '0.12', // MotionCam RAW: export bitrate when matching the source (bits per pixel; 0.12 = about 30 Mbit/s at 4K 30 fps)
+  MCRAW_EXPORT_BPP: '0.3', // MotionCam RAW: export bitrate when matching the source (bits per pixel; 0.3 = about 75 Mbit/s at 4K 30 fps)
   MCRAW_STAB_CROP: '0.9', // MotionCam RAW stabilization: part of the width/height kept (0.9 = 90%; less = steadier for strong shake, smaller picture)
   MCRAW_STAB_SMOOTH: '0.5', // MotionCam RAW stabilization: smoothing time in seconds (more = steadier, follows turns more slowly)
-  MCRAW_THREADS: '0', // MotionCam RAW import: frames developed at once (0 = as many as the CPU and memory allow)
+  MCRAW_THREADS: '0', // MotionCam RAW: frames developed at once (0 = half the CPU threads, so the computer stays usable)
+  LOW_PRIORITY: 'on', // on = the app's heavy work (developing, encoding) runs below normal priority: recording (OBS), games and other programs come first
 };
 
 const ORDER = Object.keys(DEFAULTS);
@@ -86,6 +90,9 @@ const COMMENTS = {
   HWACCEL: 'ffmpeg hardware decoding: cuda | d3d11va | auto | none',
   ENCODER: 'Encoder: nvencc (GPU, fast) | x265 (CPU, slow fallback)',
   NVENCC_PRESET: 'NVEncC preset: performance | default | quality | P1..P7',
+  CLEANUP: 'Remove the compression blocks of 8-bit sources (Blu-ray, web video) without losing faint drawn lines (only blocks the codec left perfectly flat are smoothed): auto (8-bit clips) | on (all clips) | off',
+  DEBAND: 'Smooth the compression blocks of 8-bit sources (dark, smooth areas) before scaling: off (default, keeps every faint line) | auto (mild for 8-bit clips) | mild | strong. It also removes faint drawn lines as weak as the blocks',
+  EXPORT_10BIT: 'Encode 10-bit (Main10) also from 8-bit (SDR) sources: on | off (on avoids banding and blocking in dark gradients; off = 8-bit for very old players)',
   WORK_DIR: 'Folder for previews and temporary files. Empty = system temp folder',
   OUTPUT_DIR: 'Default export folder. Empty = same folder as the first clip',
   PROXY_WIDTH: 'Preview/tracking size in pixels (long edge)',
@@ -137,10 +144,16 @@ function ensureEnv() {
   }
 }
 
+// Old defaults replaced: MCRAW_EXPORT_BPP 0.12 (about 30 Mbit/s at 4K 30 fps: too little for RAW detail; flat areas blocked);
+// DEBAND auto (it also removed faint drawn lines)
+const OLD_DEFAULTS = { MCRAW_EXPORT_BPP: ['0.12'], DEBAND: ['auto'] };
+
 function load() {
   ensureEnv();
   let fileVals = {};
   if (fs.existsSync(ENV_PATH)) fileVals = parseEnv(fs.readFileSync(ENV_PATH, 'utf8'));
+  // a setting still at an old default takes the new one (a value set by hand stays)
+  for (const [k, olds] of Object.entries(OLD_DEFAULTS)) if (olds.includes(fileVals[k])) fileVals[k] = DEFAULTS[k];
   const cfg = { ...DEFAULTS, ...fileVals };
   // empty or the bare name: use the dovi_tool found in Documents, if there is one
   if (!cfg.DOVI_TOOL_PATH || cfg.DOVI_TOOL_PATH === DOVI_BARE) cfg.DOVI_TOOL_PATH = findDoviTool();

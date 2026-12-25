@@ -299,6 +299,17 @@ function decodeLegacy(out, width, height, d) {
   return o;
 }
 
+// DNG LightSource code for an illuminant given as a number or as a name ("standarda", "d65", "Tungsten", ...)
+const ILLUM_NAMES = { daylight: 1, fluorescent: 2, tungsten: 3, incandescent: 3, flash: 4, fineweather: 9, cloudyweather: 10, cloudy: 10, shade: 11,
+  daylightfluorescent: 12, daywhitefluorescent: 13, coolwhitefluorescent: 14, whitefluorescent: 15, warmwhitefluorescent: 16,
+  standarda: 17, stda: 17, a: 17, standardb: 18, stdb: 18, b: 18, standardc: 19, stdc: 19, c: 19, d55: 20, d65: 21, d75: 22, d50: 23, isostudiotungsten: 24 };
+function illuminantCode(v, dflt) {
+  const n = Number(v);
+  if (Number.isFinite(n) && n > 0) return n;
+  if (typeof v === 'string') { const k = v.toLowerCase().replace(/[^a-z0-9]/g, ''); if (ILLUM_NAMES[k]) return ILLUM_NAMES[k]; }
+  return dflt;
+}
+
 // Camera description used for developing (container metadata, with the defaults MotionCam's example uses).
 function cameraInfo(h) {
   const m = h.metadata;
@@ -311,7 +322,9 @@ function cameraInfo(h) {
     whiteLevel: Number(m.whiteLevel) || 1023,
     colorMatrix1: arr('colorMatrix1', 9), colorMatrix2: arr('colorMatrix2', 9),
     forwardMatrix1: arr('forwardMatrix1', 9), forwardMatrix2: arr('forwardMatrix2', 9),
-    illuminant1: Number(m.calibrationIlluminant1) || 21, illuminant2: Number(m.calibrationIlluminant2) || 17,
+    // MotionCam writes the calibration illuminants as names (colorIlluminant1: "standarda", colorIlluminant2: "d65");
+    // DNG files use numbers (calibrationIlluminant1/2). Without them, the usual phone order: 1 = Standard A, 2 = D65.
+    illuminant1: illuminantCode(m.colorIlluminant1 ?? m.calibrationIlluminant1, 17), illuminant2: illuminantCode(m.colorIlluminant2 ?? m.calibrationIlluminant2, 21),
     baselineExposure: Number(m.baselineExposure) || 0,
     orientation: Number(m.sensorOrientation) || 0,
     model: (m.extraData && m.extraData.metadata && m.extraData.metadata['build.model']) || m.uniqueCameraModel || '',

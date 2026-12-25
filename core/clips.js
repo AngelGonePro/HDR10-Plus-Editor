@@ -133,7 +133,9 @@ function cacheDir(paths, file, longEdge) {
 }
 
 // HEVC bits per pixel for raw clips' "match the source" export bitrate (0.12 = about 30 Mbit/s at 4K 30 fps)
-function rawBpp(paths) { const v = Number(((paths && paths.cfg) || {}).MCRAW_EXPORT_BPP); return v > 0 ? v : 0.12; }
+function rawBpp(paths) { const v = Number(((paths && paths.cfg) || {}).MCRAW_EXPORT_BPP); return v > 0 ? v : 0.3; }
+// the export bitrate of a developed RAW clip (its copy is lossless: its own bitrate means nothing for the export)
+function rawBitrate(paths, info) { info.rawDeveloped = true; return Math.round(info.width * info.height * (info.avgFps || 30) * rawBpp(paths)); }
 
 // The .env settings of the stabilization
 function stabSettingsOf(paths) {
@@ -194,6 +196,7 @@ async function importRaw(paths, file, longEdge, onProgress, { fresh = false, gra
   const key = JSON.stringify({ v: raw.RAW_VERSION, manual, settings, stab: stabilize ? stabSettings : null });
   if (old && old.rawKey === key && old.info && fs.existsSync(old.info.path) && old.proxy && fs.existsSync(old.proxy.file)) {
     log.info(`Using the developed raw clip ${file} (${dir})`);
+    old.info.videoBitrate = rawBitrate(paths, old.info); // as the current setting says
     if (await upgradePreview(paths, old, dir, longEdge, onProgress)) fs.writeFileSync(meta, JSON.stringify(old));
     onProgress({ stage: 'ready', frac: 1 });
     return old;
@@ -201,15 +204,21 @@ async function importRaw(paths, file, longEdge, onProgress, { fresh = false, gra
   fs.mkdirSync(dir, { recursive: true });
   log.info(`${path.basename(file)}: developing the MotionCam RAW clip (${manual ? `grade ${JSON.stringify(manual)}` : 'automatic grade'}; ` +
     `peak ${settings.peak} nits, scene average ${settings.mid} nits, vibrance ${settings.vib})`);
-  const r = await raw.develop(paths, file, path.join(dir, 'raw'), { manual, settings, stabilize, stabSettings, onProgress });
+  // developed at reduced size (4x4 or 2x2 sensor cells per pixel, enough for the preview: 3-9x less work): the preview
+  // and the Grade panel come from it; the full-size master is made when an export needs it (ensureFull)
+  const cell = raw.previewCell(file, longEdge);
+  const r = await raw.develop(paths, file, path.join(dir, 'raw'), { manual, settings, stabilize, stabSettings, onProgress, cell });
   onProgress({ stage: 'Reading the developed clip', frac: 0 });
   const info = await probe.probeClip(paths, r.master);
   if (!info.nFrames) throw new Error(`The developed clip of ${file} has no frames`);
+  // the clip's size everywhere (crop, zoom, blur boxes, export) is the full size; only this file is smaller
+  info.half = { w: info.width, h: info.height, cell };
+  info.width = info.dispW = r.width; info.height = info.dispH = r.height;
   info.decodeChecked = true;                         // the master is written by this app: every frame decodes
   info.knownCuts = (r.plan.cutSamples || []).slice(1); // exact cuts from the automatic grade (used for Dolby Vision scenes)
   // the developed copy is lossless (its own bitrate means nothing for the export): the export's "match the source"
   // bitrate for a raw clip is that of a high-quality HEVC recording of the same size and frame rate
-  info.videoBitrate = Math.round(info.width * info.height * (info.avgFps || 30) * rawBpp(paths));
+  info.videoBitrate = rawBitrate(paths, info);
   // a new preview file for every grade (the old one may still be open in the preview)
   const pxFile = path.join(dir, `proxy_${crypto.createHash('sha1').update(r.master).digest('hex').slice(0, 8)}.mp4`);
   let px = await proxy.makeProxy(paths, info, pxFile, longEdge, (f) => onProgress({ stage: 'Making preview', frac: f }));
@@ -226,12 +235,30 @@ async function importRaw(paths, file, longEdge, onProgress, { fresh = false, gra
     raw: { width: r.width, height: r.height, frames: r.frames, fps: r.fps, maxCLL: r.maxCLL, maxFALL: r.maxFALL, shots: r.plan.shots,
       iso: r.plan.iso, mid: s.mid, sceneCdm2: s.sceneKeyCdm2, exposureMetadata: r.plan.haveExposureMetadata, peak: settings.peak,
       brightLimitStops: s.brightLimitStops || 0, flashes: s.flashes || 0,
-      motion: raw.motionInfo(file), stab: r.stab || null, sensorW: r.sensorW || null, sensorH: r.sensorH || null },
+      motion: raw.motionInfo(file), stab: r.stab || null, sensorW: r.sensorW || null, sensorH: r.sensorH || null, cell },
     grade: manual, stab: stabilize, rawKey: key,
   };
   fs.writeFileSync(meta, JSON.stringify(clip));
   onProgress({ stage: 'ready', frac: 1 });
   return clip;
+}
+
+// A RAW clip developed at half size (the import): its full-size master, developed now with the same grade (the export
+// needs it). The clip's info then points at it. -> true if it was made
+async function ensureFull(paths, c, onProgress = () => {}) {
+  if (!c || !c.raw || !c.info || !c.info.half) return false;
+  const r = await raw.develop(paths, c.file, path.join(c.cache, 'raw'), {
+    manual: c.grade || null, settings: rawSettings(paths), stabilize: !!c.stab, stabSettings: stabSettingsOf(paths), onProgress });
+  const info = await probe.probeClip(paths, r.master);
+  if (info.nFrames !== c.info.nFrames || info.width !== c.info.width || info.height !== c.info.height) {
+    throw new Error(`${path.basename(c.file)}: the full-size development (${info.width}x${info.height}, ${info.nFrames} frames) does not match its preview (${c.info.width}x${c.info.height}, ${c.info.nFrames} frames)`);
+  }
+  info.decodeChecked = true;
+  info.knownCuts = c.info.knownCuts;
+  info.videoBitrate = rawBitrate(paths, info);
+  c.info = info;
+  try { fs.writeFileSync(path.join(c.cache, 'clip.json'), JSON.stringify(c)); } catch (e) { log.warn(`Could not save ${c.cache}: ${e.message}`); }
+  return true;
 }
 
 // fresh = forget the cached preview and read everything again
@@ -325,7 +352,7 @@ async function importClip(paths, file, longEdge, onProgress = () => {}, { fresh 
 
 // A still of a raw clip with the given grade (Grade panel preview), as an 8-bit SDR PNG like the preview.
 async function rawStill(paths, c, frame, grade, outPng, size = {}) {
-  return raw.stillPng(paths, c.file, path.join(c.cache, 'raw'), frame, grade || null, rawSettings(paths), outPng, { ...size, stabilize: !!c.stab, stabSettings: stabSettingsOf(paths) });
+  return raw.stillPng(paths, c.file, path.join(c.cache, 'raw'), frame, grade || null, rawSettings(paths), outPng, { ...size, stabilize: !!c.stab, stabSettings: stabSettingsOf(paths), cell: (c.raw && c.raw.cell) || 2 });
 }
 
-module.exports = { cacheBytes, deleteCache, cacheDirsOf, importClip, matchDecodedFrames, rawStill, rawSettings };
+module.exports = { cacheBytes, deleteCache, cacheDirsOf, importClip, matchDecodedFrames, rawStill, rawSettings, ensureFull };

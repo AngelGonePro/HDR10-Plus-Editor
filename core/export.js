@@ -77,11 +77,17 @@ function selectExpr(keep) {
 // `pick` replaces the plain frame selection when the video gets one fixed frame
 // rate (it drops / repeats frames; see cfrPick).
 // raw = true: only the blur, crop and turning (the picture at its own size, for the zoom step, which scales it)
-function buildChain({ inIdx, maskIdx, keep, pick, blurStrength, blurStyle, srcW, srcH, outW, outH, fitW, fitH, tenBit, label, rot = 0, crop = null, raw = false }) {
+// deband: the cleanup of a compressed 8-bit source (see cleanupFilter), applied first, so the smoothed picture
+// is what gets cropped, scaled and encoded
+function buildChain({ inIdx, maskIdx, keep, pick, blurStrength, blurStyle, srcW, srcH, outW, outH, fitW, fitH, tenBit, label, rot = 0, crop = null, raw = false, deband = '' }) {
   const pf = tenBit ? 'yuv420p10le' : 'yuv420p';
   const parts = [];
   const t = `c${inIdx}`;
-  const sel = `${pick || `select='${selectExpr(keep)}',setpts=N/25/TB`},format=${pf}`;
+  // deband: '' | a filter string | { blocks, post } from cleanupFilter (blocks: the flat-block graph, on the
+  // decoded 8-bit picture at its own size so the codec's block grid lines up; post: filters after the bit-depth change)
+  const db = deband && typeof deband === 'object' ? deband : { blocks: false, post: deband || '' };
+  const pre = db.blocks ? `${flatBlockGraph(`fb${label}${inIdx}`, srcW, srcH)},` : '';
+  const sel = `${pick || `select='${selectExpr(keep)}',setpts=N/25/TB`},${pre}format=${pf}${db.post ? `,${db.post}` : ''}`;
   const cw = crop ? crop.w : srcW, ch = crop ? crop.h : srcH;
   const turned = normRot(rot) % 180 ? { w: ch, h: cw } : { w: cw, h: ch };
   const fw = fitW || outW, fh = fitH || outH;
@@ -186,14 +192,87 @@ async function zoomFeed(paths, { args, rawW, rawH, boxes, fitW, fitH, outW, outH
 // the ffmpeg input arguments for frames coming from the zoom step (stdin)
 function rawInArgs(w, h, tenBit) { return ['-f', 'rawvideo', '-pix_fmt', tenBit ? 'yuv420p10le' : 'yuv420p', '-s', `${w}x${h}`, '-r', '25', '-i', '-']; }
 
+// Deband (setting DEBAND): compressed 8-bit sources (Blu-ray, web video) often have flat blocks and steps in dark,
+// smooth areas (a near-black suit, a night sky), which show once the picture is brightened or scaled up. ffmpeg's
+// deband (the f3kdb method) smooths them into the gradient they stand for, in flat areas only (edges and texture,
+// such as halftone dots, are left), with fine dither. off (default): the source as it is. A compression block and
+// a faint drawn line (e.g. the hatching on a dark roof in Spider-Verse, about 1 code value against the blocks' 2)
+// can't be told apart: any cleanup that removes the blocks also removes such lines, so it is opt-in. auto = mild for
+// 8-bit clips (not HDR or RAW clips, which have none); mild; strong (smoother, softens fine patterns more).
+const DEBAND = {
+  mild: 'deband=1thr=0.015:2thr=0.015:3thr=0.015:range=16:blur=1',
+  strong: 'deband=1thr=0.025:2thr=0.025:3thr=0.025:range=20:blur=1',
+};
+function debandFilter(info, mode) {
+  const m = String(mode || 'off').toLowerCase();
+  if (m === 'off') return '';
+  if (m === 'mild' || m === 'strong') return DEBAND[m];
+  return info.bitDepth > 8 || info.rawDeveloped ? '' : DEBAND.mild;
+}
+
+// Block cleanup (setting CLEANUP, default auto = 8-bit clips): removes the compression blocks of a compressed
+// 8-bit source without touching faint drawn detail.
+// What tells them apart: a block the codec flattened (all its detail thrown away, only its average left) is
+// perfectly flat inside, with a step at its edges, while real detail, however faint (a one-code-value hatching,
+// a fence, grain), always leaves some variation inside its block. Measured on Spider-Verse: on a near-black suit
+// 41% of the 8x8 blocks are perfectly flat; on a faint fence 1.5% are.
+// So, for every 8x8 block of the luma (4x4 of the chroma, the same area), on the decoded picture itself so the grid
+// lines up:
+//   - flat: no pixel differs from the block's average by a code value or more (range 0 or 1)
+//   - not at an edge: the averages of the block and its 8 neighbours differ by at most 12 code values (so a hard
+//     edge next to a flat block isn't smeared into it)
+//   - such a block is replaced by the smooth surface through the block averages (bilinear between the block
+//     centres, at 16-bit precision): the gradient the blocks stood for. Every other block is left exactly as is.
+// After the bit-depth change, a light deblock on the 8- and 16-pixel grid smooths the steps between textured blocks
+// (only where both sides are nearly flat; diagonal and fine lines stay).
+// Tested on Spider-Verse: the blocks on the suit at 1:36 smoothed, the fence and roof hatching at 0:23 unchanged
+// (a deband and a temporal denoise were tried before and both removed that hatching).
+const GRID_DEBLOCK = 'deblock=filter=strong:block=8:alpha=0.12:beta=0.07:gamma=0.07:delta=0.07,'
+  + 'deblock=filter=strong:block=16:alpha=0.12:beta=0.07:gamma=0.07:delta=0.07';
+// pfx: a label prefix unique in the graph; w x h: the decoded picture's size. Input: 8-bit 4:2:0; output yuv420p16le.
+function flatBlockGraph(pfx, w, h) {
+  const DEV = 257, NB = 12 * 257; // one code value; 12 code values (in 16-bit)
+  const plane = (n, input, pw, ph, B) => {
+    const W = Math.ceil(pw / B) * B, H = Math.ceil(ph / B) * B, bw = W / B, bh = H / B, q = `${pfx}${n}`, cut = W !== pw || H !== ph;
+    const pad = cut ? `,pad=${W}:${H}:0:0,fillborders=right=${W - pw}:bottom=${H - ph}:mode=smear` : '';
+    return [
+      `[${input}]format=gray16le${pad},split=3[${q}o][${q}a][${q}b]`,
+      `[${q}a]scale=${bw}:${bh}:flags=area,split=3[${q}d0][${q}d1][${q}d2]`, // block averages
+      `[${q}d0]scale=${W}:${H}:flags=neighbor[${q}dn]`,
+      // flat: no pixel a code value or more from its block's average
+      `[${q}b][${q}dn]blend=all_mode=difference,lut=c0='if(gte(val,${DEV}),65535,0)',scale=${bw}:${bh}:flags=area,lut=c0='if(eq(val,0),65535,0)'[${q}f]`,
+      `[${q}d1]split[${q}x][${q}y]`, `[${q}x]dilation[${q}mx]`, `[${q}y]erosion[${q}mn]`,
+      `[${q}mx][${q}mn]blend=all_mode=difference,lut=c0='if(lte(val,${NB}),65535,0)'[${q}s]`, // not at an edge
+      `[${q}f][${q}s]blend=all_mode=darken,scale=${W}:${H}:flags=neighbor[${q}m]`,
+      `[${q}d2]scale=${W}:${H}:flags=bilinear[${q}i]`, // the smooth surface through the averages
+      `[${q}o][${q}i][${q}m]maskedmerge${cut ? `,crop=${pw}:${ph}:0:0` : ''}[${q}r]`,
+    ];
+  };
+  const cw = Math.ceil(w / 2), ch = Math.ceil(h / 2);
+  return [`format=yuv420p,extractplanes=y+u+v[${pfx}Y][${pfx}U][${pfx}V]`,
+    ...plane('y', `${pfx}Y`, w, h, 8), ...plane('u', `${pfx}U`, cw, ch, 4), ...plane('v', `${pfx}V`, cw, ch, 4),
+    `[${pfx}yr][${pfx}ur][${pfx}vr]mergeplanes=map0s=0:map0p=0:map1s=1:map1p=0:map2s=2:map2p=0:format=yuv420p16le`].join(';');
+}
+// '' or { blocks, post } for buildChain
+function cleanupFilter(info, s) {
+  const m = String(s.cleanup || 'auto').toLowerCase();
+  const eight = !(info.bitDepth > 8) && !info.rawDeveloped;
+  const blocks = m === 'on' || (m === 'auto' && eight);
+  const post = [blocks ? GRID_DEBLOCK : '', debandFilter(info, s.deband)].filter(Boolean).join(',');
+  return blocks || post ? { blocks, post } : '';
+}
+function cleanupDesc(c) {
+  return !c ? '' : [c.blocks ? 'flat compression blocks smoothed (detail kept), grid deblock' : '', c.post && !c.blocks ? c.post : ''].filter(Boolean).join('; ');
+}
+
 function finish(label, { rate, tenBit, extra = '' }) {
   const pf = tenBit ? 'yuv420p10le' : 'yuv420p';
   return `[${label}]${extra}format=${pf},settb=expr=${rate[1]}/${rate[0]},setpts=N[out]`;
 }
 
 // A clip's own part: blur, optional fade from/to black at its ends.
-function buildGraph({ keep, pick, useMask, blurStrength, blurStyle, srcW, srcH, outW, outH, fitW, fitH, rate, tenBit, fadeIn = 0, fadeOut = 0, count = 0, rot = 0, crop = null }) {
-  const parts = buildChain({ inIdx: 0, maskIdx: useMask ? 1 : null, keep, pick, blurStrength, blurStyle, srcW, srcH, outW, outH, fitW, fitH, tenBit, label: 'v', rot, crop });
+function buildGraph({ keep, pick, useMask, blurStrength, blurStyle, srcW, srcH, outW, outH, fitW, fitH, rate, tenBit, fadeIn = 0, fadeOut = 0, count = 0, rot = 0, crop = null, deband = '' }) {
+  const parts = buildChain({ inIdx: 0, maskIdx: useMask ? 1 : null, keep, pick, blurStrength, blurStyle, srcW, srcH, outW, outH, fitW, fitH, tenBit, label: 'v', rot, crop, deband });
   let extra = '';
   if (fadeIn > 0) extra += `fade=t=in:start_frame=0:nb_frames=${fadeIn},`;
   if (fadeOut > 0) extra += `fade=t=out:start_frame=${count - fadeOut}:nb_frames=${fadeOut},`;
@@ -221,7 +300,10 @@ function nvenccArgs(clip, s, outFile, kbps, tenBit) {
   const a = ['--y4m', '-i', '-', '-c', 'hevc', '--profile', tenBit ? 'main10' : 'main',
     '--output-depth', tenBit ? '10' : '8', '-u', s.nvenccPreset || 'quality',
     '--vbr', String(kbps), '--max-bitrate', String(Math.round(kbps * 1.5)),
-    '--multipass', '2pass-full', '--lookahead', '32'];
+    '--multipass', '2pass-full', '--lookahead', '32',
+    // adaptive quantization, spatial and over time (strength: automatic). Off by default in NVENC, which then
+    // gives flat and dark areas (water, sky, shadows, smooth upscaled parts) too few bits: they block
+    '--aq', '--aq-temporal'];
   if (c.prim) a.push('--colorprim', c.prim);
   if (c.trc) a.push('--transfer', c.trc);
   if (c.mat) a.push('--colormatrix', c.mat);
@@ -242,7 +324,8 @@ function x265Args(clip, kbps, tenBit) {
   if (clip.masterDisplay) p.push(`master-display=${clip.masterDisplay}`);
   if (clip.maxCll) p.push(`max-cll=${clip.maxCll}`);
   if (clip.isPQ) p.push('hdr10=1');
-  p.push('repeat-headers=1', 'aud=1', `vbv-maxrate=${Math.round(kbps * 1.5)}`, `vbv-bufsize=${Math.round(kbps * 2)}`);
+  // aq-mode 3: adaptive quantization that also favours dark areas (no blocking in shadows of HDR video)
+  p.push('repeat-headers=1', 'aud=1', 'aq-mode=3', `vbv-maxrate=${Math.round(kbps * 1.5)}`, `vbv-bufsize=${Math.round(kbps * 2)}`);
   return ['-c:v', 'libx265', '-preset', 'medium', '-b:v', `${kbps}k`, '-profile:v', tenBit ? 'main10' : 'main',
     '-x265-params', p.join(':')];
 }
@@ -283,6 +366,9 @@ async function countFrames(paths, file) {
 
 async function exportProject(paths, project, settings, outPath, onProgress = () => {}) {
   proc.resetCancel();
+  // (a RAW clip's half-size preview master is never exported: clips.ensureFull makes the full-size one first)
+  const halfRaw = project.clips.find((c) => c.info && c.info.half);
+  if (halfRaw) throw new Error(`${path.basename(halfRaw.info.path)} is the half-size preview of a RAW clip; it must be developed at full size before the export`);
   const stamp0 = new Date().toISOString().replace(/[:.]/g, '-');
   const work = path.join(paths.workDir, `export-${stamp0}`);
   try {
@@ -338,7 +424,11 @@ async function runExport(paths, project, settings, outPath, onProgress, work) {
     throw new Error('Clips can only be joined if they are all the same type (all HDR10+/HDR10 or all SDR). ' +
       plan.map((p) => `${path.basename(p.c.info.path)}: ${p.c.info.colorTransfer}, ${p.c.info.bitDepth}-bit`).join(', '));
   }
-  const tenBit = plan[0].c.info.bitDepth > 8;
+  // 10-bit (HEVC Main10) also for 8-bit (SDR) sources: the encoder works in finer steps, so dark gradients and
+  // fine patterns don't band or block (NVENC in 8-bit does, even at high bitrates); plays wherever HEVC plays.
+  // s.tenBit false (EXPORT_10BIT=off) = 8-bit for 8-bit sources, as before.
+  const tenBit = s.tenBit === false ? plan[0].c.info.bitDepth > 8 : true;
+  if (tenBit && !(plan[0].c.info.bitDepth > 8)) log.info('Encoding in 10-bit (Main10) from an 8-bit source: no banding or blocking in dark gradients');
   // HDR10+ (settings h10Keep, default on, and h10Generate, default off):
   //   h10Keep off: the video is written without HDR10+ (also clips that have it lose it)
   //   h10Generate on: PQ clips without HDR10+ get it, measured scene by scene from their
@@ -529,10 +619,14 @@ async function runExport(paths, project, settings, outPath, onProgress, work) {
   // Never more than 0.4 bits per output pixel (4K 30 fps: about 100 Mbit/s) and 400 Mbit/s: a source with an
   // unusual bitrate (a lossless file) must not ask the encoder for gigabits (NVENC rejects it outright)
   const kbpsCap = (p) => Math.round(Math.min(400000, (0.4 * D.w * D.h * (p.c.info.avgFps || 30)) / 1000));
+  // Matching the source: a compressed source (a phone recording) gets 25 % more than its own bitrate, since
+  // every re-encode loses some quality and the same bitrate comes out a little worse; a developed RAW clip
+  // has its own rate already (MCRAW_EXPORT_BPP, see clips.js), used as it is.
   const kbpsFor = (p) => {
+    const gen = p.c.info.rawDeveloped ? 1 : 1.25;
     const k = s.bitrateMode === 'fixed'
       ? Math.max(500, Number(s.bitrateKbps) || 40000)
-      : Math.max(2000, Math.round((p.c.info.videoBitrate / 1000) * areaFactor((p.fit.w * p.fit.h) / (p.c.info.dispW * p.c.info.dispH))));
+      : Math.max(2000, Math.round((p.c.info.videoBitrate / 1000) * gen * areaFactor((p.fit.w * p.fit.h) / (p.c.info.dispW * p.c.info.dispH))));
     const cap = kbpsCap(p);
     if (k > cap) { log.warn(`${path.basename(p.c.info.path)}: bitrate ${k} kbps limited to ${cap} kbps`); return cap; }
     return k;
@@ -747,7 +841,8 @@ async function runExport(paths, project, settings, outPath, onProgress, work) {
     if (!maskFile) log.info(`${tag}: no plates in these frames, no blur needed`);
     const rate = cfr || tl.nearestStdRate(info.avgFps);
     const chainArgs = { keep: rangesOf(mainFrames), pick: cfr ? cfrPick(p, p.head, L - p.tail) : null, blurStrength: s.blurStrength, blurStyle: s.blurStyle,
-      srcW: info.dispW, srcH: info.dispH, outW: p.dims.w, outH: p.dims.h, fitW: p.fit.w, fitH: p.fit.h, tenBit, rot: p.rot, crop: p.crop };
+      srcW: info.dispW, srcH: info.dispH, outW: p.dims.w, outH: p.dims.h, fitW: p.fit.w, fitH: p.fit.h, tenBit, rot: p.rot, crop: p.crop, deband: cleanupFilter(info, s) };
+    if (chainArgs.deband) log.info(`${tag}: cleanup: ${cleanupDesc(chainArgs.deband)}${chainArgs.deband.blocks && chainArgs.deband.post !== GRID_DEBLOCK ? `; ${chainArgs.deband.post}` : ''}`);
     const graph = buildGraph({ ...chainArgs, useMask: !!maskFile, rate, fadeIn, fadeOut, count: mainFrames.length });
     // zoom over time: the frames go through the zoom step, then fades and timing
     const zBoxes = zoomBoxes(c, mainFrames);
@@ -796,8 +891,8 @@ async function runExport(paths, project, settings, outPath, onProgress, work) {
       const aFrames = p.frames.slice(L - K), bFrames = B.frames.slice(0, K);
       const mA = await maskFor(p, `${ttag}a`, aFrames);
       const mB = await maskFor(B, `${ttag}b`, bFrames);
-      let sideA = { keep: rangesOf(aFrames), pick: cfr ? cfrPick(p, L - K, L) : null, srcW: info.dispW, srcH: info.dispH, rot: p.rot, crop: p.crop, fitW: p.fit.w, fitH: p.fit.h };
-      let sideB = { keep: rangesOf(bFrames), pick: cfr ? cfrPick(B, 0, K) : null, srcW: B.c.info.dispW, srcH: B.c.info.dispH, rot: B.rot, crop: B.crop, fitW: B.fit.w, fitH: B.fit.h };
+      let sideA = { keep: rangesOf(aFrames), pick: cfr ? cfrPick(p, L - K, L) : null, srcW: info.dispW, srcH: info.dispH, rot: p.rot, crop: p.crop, fitW: p.fit.w, fitH: p.fit.h, deband: cleanupFilter(info, s) };
+      let sideB = { keep: rangesOf(bFrames), pick: cfr ? cfrPick(B, 0, K) : null, srcW: B.c.info.dispW, srcH: B.c.info.dispH, rot: B.rot, crop: B.crop, fitW: B.fit.w, fitH: B.fit.h, deband: cleanupFilter(B.c.info, s) };
       let fileA = info.path, fileB = B.c.info.path, zA = null, zB = null;
       // a side with zoom is made first (zoomed, at the output size), then read as it is
       const boxA = zoomBoxes(c, aFrames), boxB = zoomBoxes(B.c, bFrames);

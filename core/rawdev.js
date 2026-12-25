@@ -122,10 +122,13 @@ function pqFast(nits) {
 function toneCurve(L, g) {
   if (!(L > 0)) return 0;
   // dark scenes (night): mid-tones and shadows darker, bright lights keep their brightness
-  // (full effect up to 1 stop over mid-grey, none from 3 stops up; the gain rises with L, so the curve stays monotonic)
+  // (full effect up to 2.5 stops over mid-grey, none from 4.5 stops up: lamps, signs, a lit window; the gain rises with
+  // L, so the curve stays monotonic). It started at 1 stop: in a dim room, brightly lit objects (scrambled eggs under
+  // the kitchen light, 1.9 stops over the room's mid-grey) were taken for lights and kept bright while everything
+  // around them was darkened - twice their real contrast, glowing like neon. Lit objects now keep their real contrast.
   if (g.night && g.night < 1) {
     const l = Math.log2(L / g.mid);
-    const t = l <= 1 ? 0 : l >= 3 ? 1 : ((l - 1) / 2) * ((l - 1) / 2) * (3 - (l - 1));
+    const t = l <= 2.5 ? 0 : l >= 4.5 ? 1 : ((l - 2.5) / 2) * ((l - 2.5) / 2) * (3 - (l - 2.5));
     L *= g.night + (1 - g.night) * t;
   }
   // manual shaping around mid-grey, in stops
@@ -212,8 +215,8 @@ function demosaic(m, W, H, cfa, R, G, B) {
 // spread over a few blocks, and used where only that channel clips. (Sensor scale = before white balance.)
 // Near-white clipped areas (several channels clipped, or weak channels close to the clip) are not touched here.
 const RB = 16, SAT_LO = Math.log(1.6), SAT_HI = Math.log(2.5);
-function reconstructClipped(R, G, B, W, H, gains, work) {
-  const bw = Math.ceil(W / RB), bh = Math.ceil(H / RB), nb = bw * bh;
+function reconstructClipped(R, G, B, W, H, gains, work, RBk = RB) {
+  const bw = Math.ceil(W / RBk), bh = Math.ceil(H / RBk), nb = bw * bh;
   const need = (k, n) => (work[k] && work[k].length === n ? work[k] : (work[k] = new Float32Array(n)));
   const sum = need('rcS', nb * 3), cnt = need('rcN', nb * 3), tmpS = need('rcT', nb * 3), tmpN = need('rcU', nb * 3);
   // per block and channel: sums for the mean ratio and for the slope along a glow
@@ -225,15 +228,15 @@ function reconstructClipped(R, G, B, W, H, gains, work) {
   needB.fill(0);
   let anyNeed = false;
   for (let y = 0; y < H; y++) {
-    const by = (y / RB) | 0;
+    const by = (y / RBk) | 0;
     for (let x = 0; x < W; x++) {
       const i = y * W + x;
       const v0 = R[i] * ig[0], v1 = G[i] * ig[1], v2 = B[i] * ig[2];
       const c = v0 >= v1 ? (v0 >= v2 ? 0 : 2) : (v1 >= v2 ? 1 : 2);
       const vc = c === 0 ? v0 : c === 1 ? v1 : v2, vo = c === 0 ? Math.max(v1, v2) : c === 1 ? Math.max(v0, v2) : Math.max(v0, v1);
-      if (vc >= 0.96) { if (vo < 0.96) { anyNeed = true; needB[by * bw + ((x / RB) | 0)] = 1; } continue; }
+      if (vc >= 0.96) { if (vo < 0.96) { anyNeed = true; needB[by * bw + ((x / RBk) | 0)] = 1; } continue; }
       if (vc < 0.03 || vc >= 0.9 || vo <= 0.002) continue;
-      const k = (by * bw + ((x / RB) | 0)) * 3 + c;
+      const k = (by * bw + ((x / RBk) | 0)) * 3 + c;
       const a = k * 6;
       acc[a]++; acc[a + 1] += vo; acc[a + 2] += vc; acc[a + 3] += vo * vo; acc[a + 4] += vo * vc; acc[a + 5] += vc * vc;
     }
@@ -264,12 +267,26 @@ function reconstructClipped(R, G, B, W, H, gains, work) {
   // (a wide clipped band of sky takes the colour of its own unclipped part)
   const dist = need('rcD', nb * 3);
   for (let k = 0; k < nb * 3; k++) dist[k] = cnt[k] > 0 ? 0 : 99;
-  for (let pass = 0; pass < 64; pass++) {
-    let grew = false;
-    tmpS.set(sum); tmpN.set(cnt);
-    for (let by = 0; by < bh; by++) for (let bx = 0; bx < bw; bx++) for (let c = 0; c < 3; c++) {
-      const k = (by * bw + bx) * 3 + c;
-      if (cnt[k] > 0) continue;
+  // (level by level from the measured blocks: each pass only visits the blocks next to the ones filled in the pass
+  // before - the same values as sweeping every block 64 times, without the sweeps)
+  let front = [];
+  for (let k = 0; k < nb * 3; k++) if (cnt[k] > 0) front.push(k);
+  const seen = need('rcV', nb * 3); seen.fill(0);
+  for (let pass = 0; pass < 64 && front.length; pass++) {
+    const cand = [];
+    for (const q of front) {
+      const c = q % 3, bq = (q - c) / 3, qy = (bq / bw) | 0, qx = bq - qy * bw;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const yy = qy + dy, xx = qx + dx;
+        if (yy < 0 || yy >= bh || xx < 0 || xx >= bw) continue;
+        const k = (yy * bw + xx) * 3 + c;
+        if (cnt[k] > 0 || seen[k] === pass + 1) continue;
+        seen[k] = pass + 1; cand.push(k);
+      }
+    }
+    const vals = new Float64Array(cand.length);
+    for (let j = 0; j < cand.length; j++) {
+      const k = cand[j], c = k % 3, bk = (k - c) / 3, by = (bk / bw) | 0, bx = bk - by * bw;
       let s2 = 0, n2 = 0;
       for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
         const yy = by + dy, xx = bx + dx;
@@ -277,10 +294,10 @@ function reconstructClipped(R, G, B, W, H, gains, work) {
         const q = (yy * bw + xx) * 3 + c;
         if (cnt[q] > 0) { s2 += sum[q] / cnt[q]; n2++; }
       }
-      if (n2) { tmpS[k] = s2 / n2; tmpN[k] = 1; dist[k] = pass + 1; grew = true; }
+      vals[j] = s2 / n2;
     }
-    sum.set(tmpS); cnt.set(tmpN);
-    if (!grew) break;
+    for (let j = 0; j < cand.length; j++) { const k = cand[j]; sum[k] = vals[j]; cnt[k] = 1; dist[k] = pass + 1; }
+    front = cand;
   }
   // a smooth ratio field: averaged over 5x5 blocks (twice), and interpolated between block centres per pixel, so
   // neighbouring blocks (a building's ratio here, the haze's there) don't leave 16 px patches of different colour
@@ -302,7 +319,7 @@ function reconstructClipped(R, G, B, W, H, gains, work) {
     }
   }
   const ratioAt = (x, y, c) => {
-    const fx = Math.max(0, Math.min(bw - 1, (x + 0.5) / RB - 0.5)), fy = Math.max(0, Math.min(bh - 1, (y + 0.5) / RB - 0.5));
+    const fx = Math.max(0, Math.min(bw - 1, (x + 0.5) / RBk - 0.5)), fy = Math.max(0, Math.min(bh - 1, (y + 0.5) / RBk - 0.5));
     const x0 = fx | 0, y0 = fy | 0, x1 = Math.min(bw - 1, x0 + 1), y1 = Math.min(bh - 1, y0 + 1), ax = fx - x0, ay = fy - y0;
     const v00 = lr[(y0 * bw + x0) * 3 + c], v01 = lr[(y0 * bw + x1) * 3 + c], v10 = lr[(y1 * bw + x0) * 3 + c], v11 = lr[(y1 * bw + x1) * 3 + c];
     let s2 = 0, w2 = 0;
@@ -323,9 +340,9 @@ function reconstructClipped(R, G, B, W, H, gains, work) {
     }
   }
   for (let y = 0; y < H; y++) {
-    const by = (y / RB) | 0;
+    const by = (y / RBk) | 0;
     for (let x = 0; x < W; x++) {
-      if (!todo[by * bw + ((x / RB) | 0)]) { x = (((x / RB) | 0) + 1) * RB - 1; continue; }
+      if (!todo[by * bw + ((x / RBk) | 0)]) { x = (((x / RBk) | 0) + 1) * RBk - 1; continue; }
       const i = y * W + x;
       const v0 = R[i] * ig[0], v1 = G[i] * ig[1], v2 = B[i] * ig[2];
       const c = v0 >= v1 ? (v0 >= v2 ? 0 : 2) : (v1 >= v2 ? 1 : 2);
@@ -338,7 +355,7 @@ function reconstructClipped(R, G, B, W, H, gains, work) {
       // trusted less: it fades toward no extra tint (after white balance, the clipped channel at the geometric mean of
       // the other two: a grey stays grey, a peach haze stays peach), so a building inside a blown haze keeps its own
       // pale colour instead of taking a distant block's green. Full trust within 2 blocks (32 px), none from 6.
-      const dd = dist[(by * bw + ((x / RB) | 0)) * 3 + c];
+      const dd = dist[(by * bw + ((x / RBk) | 0)) * 3 + c];
       if (dd > 2) {
         const tr = dd >= 6 ? 0 : 1 - (dd - 2) / 4;
         const oc = [0, 1, 2].filter((o) => o !== c).map((o) => Math.max(1e-6, [v0, v1, v2][o] * gains[o]));
@@ -349,8 +366,24 @@ function reconstructClipped(R, G, B, W, H, gains, work) {
       // (saturation judged after white balance: on the sensor's scale green reads about 2x red / blue even on a grey,
       // so a pale haze next to a building would look like a green light; the other channel's larger gain is used, so
       // only a light that is surely saturated counts)
-      const ov = own[(by * bw + ((x / RB) | 0)) * 3 + c] + satShift[c];
-      if (ov > lrv + satShift[c] && ov > SAT_LO) { const q = Math.min(1, (ov - SAT_LO) / (SAT_HI - SAT_LO)); lrv += (ov - satShift[c] - lrv) * q * q * (3 - 2 * q); }
+      const ov = own[(by * bw + ((x / RBk) | 0)) * 3 + c] + satShift[c];
+      let satq = 0;
+      if (ov > SAT_LO) { const q = Math.min(1, (ov - SAT_LO) / (SAT_HI - SAT_LO)); satq = q * q * (3 - 2 * q); }
+      if (ov > lrv + satShift[c] && ov > SAT_LO) lrv += (ov - satShift[c] - lrv) * satq;
+      // a clipped green with red or blue close to the clip too is a near-white highlight (green has the smallest gain, so
+      // it clips first on anything pale: white, cream, a pale sky, bright yellow food). The ratio measured next to it is
+      // not its colour there: it turned a white or a pale blue into a green patch and bright yellow eggs greenish, at full
+      // size only (the Grade panel's half-size picture rarely reaches the clip, so it did not show it). The brighter the
+      // other channels are next to it after white balance (40% -> 70% of the green), the more its rebuilt value goes to no extra tint (the geometric mean
+      // of the other two after white balance). A saturated light keeps its ratio (a green LED has red and blue far below).
+      if (c === 1) {
+        const oc = [0, 2].map((o) => Math.max(1e-6, [v0, v1, v2][o] * gains[o]));
+        const lrN = Math.log(Math.max(1e-6, Math.sqrt(oc[0] * oc[1]) / gains[c]) / vo);
+        // how bright the brighter of red / blue is next to the clipped green, after white balance (judged there, not on
+        // the sensor's scale: with a red gain of about 2, a bright yellow's red reads only half of its green on the sensor)
+        const rho = Math.max(oc[0], oc[1]) / Math.max(1e-6, vc * gains[c]);
+        if (lrN < lrv) { const q = Math.max(0, Math.min(1, (rho - 0.4) / 0.3)); lrv += (lrN - lrv) * q * q * (3 - 2 * q) * (1 - satq); }
+      }
       const est = Math.min(16, vo * Math.exp(lrv));
       if (est <= vc) continue;
       const t = Math.min(1, (vc - 0.92) / 0.06), wgt = t * t * (3 - 2 * t);
@@ -416,14 +449,17 @@ const CFA_MAP = { rggb: [0, 1, 1, 2], bggr: [2, 1, 1, 0], grbg: [1, 0, 2, 1], gb
 //   - t = 1 - amount * that; never below 0.3 (no extreme stretching of what is left)
 // Half of the haze's tint is removed; per pixel, never more than 85 % of a channel.
 // amount 0..0.85 (slider 0..100 %). Returns { t, A, gw, gh, bs } for bilinear sampling per pixel.
-function dehazeMap(R, G, B, W, H, M, K, amount, work) {
-  const bs = Math.max(8, Math.round(W / 240)), gw = Math.ceil(W / bs), gh = Math.ceil(H / bs), n = gw * gh;
+function dehazeMap(R, G, B, W, H, M, K, amount, work, cell = 1) {
+  // block and filter sizes from the full-size width (multiples of 4), divided for the reduced developments (cell 2 / 4:
+  // each 2x2 / 4x4 sensor cell one pixel), so the same areas are used every way
+  const s2 = cell, Wf = W * s2;
+  const bs = Math.max(8, 4 * Math.round(Wf / 960)) / s2, gw = Math.ceil(W / bs), gh = Math.ceil(H / bs), n = gw * gh;
   const need = (k, T, len) => (work[k] && work[k].length === len ? work[k] : (work[k] = new T(len)));
   const br = need('dhR', Float32Array, n), bg = need('dhG', Float32Array, n), bb = need('dhB', Float32Array, n);
   for (let by = 0; by < gh; by++) for (let bx = 0; bx < gw; bx++) {
     let sr = 0, sg = 0, sb = 0, c = 0;
     const y1 = Math.min(H, (by + 1) * bs), x1 = Math.min(W, (bx + 1) * bs);
-    for (let y = by * bs; y < y1; y += 2) for (let x = bx * bs; x < x1; x += 2) { const i = y * W + x; sr += R[i]; sg += G[i]; sb += B[i]; c++; }
+    for (let y = by * bs; y < y1; y++) for (let x = bx * bs; x < x1; x++) { const i = y * W + x; sr += R[i]; sg += G[i]; sb += B[i]; c++; }
     sr /= c; sg /= c; sb /= c;
     const j = by * gw + bx;
     br[j] = (M[0] * sr + M[1] * sg + M[2] * sb) * K;
@@ -464,13 +500,13 @@ function dehazeMap(R, G, B, W, H, M, K, amount, work) {
   box(t, tmp); box(tmp, t);
   // refined at quarter resolution with a guided filter (He et al. 2010) on the picture's brightness, so the
   // haze map follows edges (horizon, branches, the edge of a screen) instead of glowing past them
-  const q = 4, qw = Math.ceil(W / q), qh = Math.ceil(H / q), qn = qw * qh;
+  const q = Math.max(4, 4 * Math.round(Wf / 3840)) / s2, qw = Math.ceil(W / q), qh = Math.ceil(H / q), qn = qw * qh;
   const ly0 = (LUMA[0] * M[0] + LUMA[1] * M[3] + LUMA[2] * M[6]) * K, ly1 = (LUMA[0] * M[1] + LUMA[1] * M[4] + LUMA[2] * M[7]) * K, ly2 = (LUMA[0] * M[2] + LUMA[1] * M[5] + LUMA[2] * M[8]) * K;
   const I = need('dhI', Float32Array, qn), P = need('dhP', Float32Array, qn);
   for (let y = 0; y < qh; y++) for (let x = 0; x < qw; x++) {
     let s0 = 0, c = 0;
     const y1 = Math.min(H, (y + 1) * q), x1 = Math.min(W, (x + 1) * q);
-    for (let yy = y * q; yy < y1; yy += 2) for (let xx = x * q; xx < x1; xx += 2) { const i = yy * W + xx; s0 += ly0 * R[i] + ly1 * G[i] + ly2 * B[i]; c++; }
+    for (let yy = y * q; yy < y1; yy++) for (let xx = x * q; xx < x1; xx++) { const i = yy * W + xx; s0 += ly0 * R[i] + ly1 * G[i] + ly2 * B[i]; c++; }
     const j = y * qw + x;
     I[j] = pqFast(Math.max(0, s0 / c));
     // the block map, bilinear
@@ -478,7 +514,7 @@ function dehazeMap(R, G, B, W, H, M, K, amount, work) {
     const x0 = gx | 0, y0 = gy | 0, fx = gx - x0, fy = gy - y0, k0 = y0 * gw + x0;
     P[j] = (t[k0] * (1 - fx) + t[k0 + 1] * fx) * (1 - fy) + (t[k0 + gw] * (1 - fx) + t[k0 + gw + 1] * fx) * fy;
   }
-  const r = Math.max(4, Math.round(qw / 60)), eps = 2e-4;
+  const r = Math.max(2, Math.round(qw / 60)), eps = 2e-4;
   const boxF = (src, dst) => {   // mean over (2r+1)^2, via a summed-area table
     const S = need('dhS', Float64Array, (qw + 1) * (qh + 1));
     for (let x = 0; x <= qw; x++) S[x] = 0;
@@ -505,38 +541,72 @@ function dehazeMap(R, G, B, W, H, M, K, amount, work) {
 }
 
 function developFrame(bayer, W0, H0, fp, work = {}) {
-  const W = W0 & ~1, H = H0 & ~1, N = W * H;
+  // fp.cell: 1 = full size; 2 / 4 = each 2x2 / 4x4 sensor cell one pixel (the reduced developments for the preview)
+  const cell = fp.cell === 4 ? 4 : fp.cell === 2 || fp.half ? 2 : 1, half = cell > 1;
+  const W = half ? Math.floor(W0 / (2 * cell)) * 2 : W0 & ~1, H = half ? Math.floor(H0 / (2 * cell)) * 2 : H0 & ~1, N = W * H;
   const need = (k, T, n) => (work[k] && work[k].length === n ? work[k] : (work[k] = new T(n)));
-  const m = need('m', Float32Array, N), clip = need('clip', Float32Array, N);
+  const m = half ? null : need('m', Float32Array, N), clip = need('clip', Float32Array, N);
   const cfa = CFA_MAP[fp.cfa] || CFA_MAP.rggb;
   const white = fp.white;
   // 1. black level, white balance, clip mark
+  // reduced size (import preview, Grade panel): each cell x cell block of the sensor is one pixel (the mean of its reds,
+  // greens and blues) - no demosaic, 4x / 16x fewer pixels, the same colours as the full-size development (which the
+  // export uses) instead of a reduced mosaic's coloured edges
   const sBl = [0, 1, 2, 3].map((k) => fp.black[k]), sSc = [0, 1, 2, 3].map((k) => 1 / (white - fp.black[k])), sG = [0, 1, 2, 3].map((k) => fp.gains[cfa[k]]);
   let anyClip = false;
-  for (let y = 0; y < H; y++) {
-    const r0 = (y & 1) << 1;
-    for (let x = 0; x < W; x++) {
-      const site = r0 | (x & 1);
-      const v = (bayer[y * W0 + x] - sBl[site]) * sSc[site];
-      const i = y * W + x;
-      // negative values (noise around the black level) are kept, so noise averages out instead of lifting the blacks
-      // clamped at the sensor clip before white balance, so a clipped red keeps its WB headroom (x1.6 or so);
-      // near-white clipped areas (which would turn pink) are made neutral below
-      m[i] = (v > 1 ? 1 : v) * sG[site];
-      // how close this site is to the sensor clip (smooth from 88% to 98%)
-      if (v > 0.88) { const t = Math.min(1, (v - 0.88) / 0.10); clip[i] = t * t * (3 - 2 * t); anyClip = true; } else clip[i] = 0;
+  const R = need('R', Float32Array, N), G = need('G', Float32Array, N), B = need('B', Float32Array, N);
+  if (half) {
+    // the sites of each colour in a 2x2 Bayer cell (offsets in the mosaic); a pixel averages cell/2 x cell/2 such cells
+    const sites = [0, 1, 2, 3], rS = sites.find((k) => cfa[k] === 0), bS = sites.find((k) => cfa[k] === 2), gS = sites.filter((k) => cfa[k] === 1);
+    const off = (k) => (k >> 1) * W0 + (k & 1);
+    const oR = off(rS), oB = off(bS), oG1 = off(gS[0]), oG2 = off(gS[1]);
+    const blR = sBl[rS], blB = sBl[bS], blG1 = sBl[gS[0]], blG2 = sBl[gS[1]], scR = sSc[rS], scB = sSc[bS], scG1 = sSc[gS[0]], scG2 = sSc[gS[1]];
+    const nc = cell >> 1, inv = 1 / (nc * nc);
+    const gR = sG[rS] * inv, gB = sG[bS] * inv, gGh = sG[gS[0]] * 0.5 * inv;
+    const ck = (v) => { if (v <= 0.88) return 0; const t = v >= 0.98 ? 1 : (v - 0.88) / 0.10; return t * t * (3 - 2 * t); };
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const i = y * W + x;
+        let sr = 0, sb = 0, sg = 0, mv = -1;
+        for (let cy = 0; cy < nc; cy++) {
+          const row = (cell * y + 2 * cy) * W0;
+          for (let cx = 0; cx < nc; cx++) {
+            const b0 = row + cell * x + 2 * cx;
+            const vr = (bayer[b0 + oR] - blR) * scR, vb = (bayer[b0 + oB] - blB) * scB;
+            const v1 = (bayer[b0 + oG1] - blG1) * scG1, v2 = (bayer[b0 + oG2] - blG2) * scG2;
+            sr += vr > 1 ? 1 : vr; sb += vb > 1 ? 1 : vb; sg += (v1 > 1 ? 1 : v1) + (v2 > 1 ? 1 : v2);
+            const m4 = Math.max(vr, vb, v1, v2); if (m4 > mv) mv = m4;
+          }
+        }
+        R[i] = sr * gR; B[i] = sb * gB; G[i] = sg * gGh;
+        if (mv > 0.88) { clip[i] = ck(mv); anyClip = true; } else clip[i] = 0;
+      }
+    }
+  } else {
+    for (let y = 0; y < H; y++) {
+      const r0 = (y & 1) << 1;
+      for (let x = 0; x < W; x++) {
+        const site = r0 | (x & 1);
+        const v = (bayer[y * W0 + x] - sBl[site]) * sSc[site];
+        const i = y * W + x;
+        // negative values (noise around the black level) are kept, so noise averages out instead of lifting the blacks
+        // clamped at the sensor clip before white balance, so a clipped red keeps its WB headroom (x1.6 or so);
+        // near-white clipped areas (which would turn pink) are made neutral below
+        m[i] = (v > 1 ? 1 : v) * sG[site];
+        // how close this site is to the sensor clip (smooth from 88% to 98%)
+        if (v > 0.88) { const t = Math.min(1, (v - 0.88) / 0.10); clip[i] = t * t * (3 - 2 * t); anyClip = true; } else clip[i] = 0;
+      }
     }
   }
-  // 3x3 max of the clip mark (two passes), only if anything is near the clip
-  if (anyClip) {
+  // 3x3 max of the clip mark (two passes; one at half size, the same area), only if anything is near the clip
+  if (anyClip && !half) {
     const tmp = need('ctmp', Float32Array, N);
     for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const i = y * W + x; let q = clip[i]; if (x > 0 && clip[i - 1] > q) q = clip[i - 1]; if (x < W - 1 && clip[i + 1] > q) q = clip[i + 1]; tmp[i] = q; }
     for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const i = y * W + x; let q = tmp[i]; if (y > 0 && tmp[i - W] > q) q = tmp[i - W]; if (y < H - 1 && tmp[i + W] > q) q = tmp[i + W]; clip[i] = q; }
   }
-  // 2. demosaic
-  const R = need('R', Float32Array, N), G = need('G', Float32Array, N), B = need('B', Float32Array, N);
-  demosaic(m, W, H, cfa, R, G, B);
-  if (anyClip) reconstructClipped(R, G, B, W, H, fp.gains, work);
+  // 2. demosaic (full size)
+  if (!half) demosaic(m, W, H, cfa, R, G, B);
+  if (anyClip) reconstructClipped(R, G, B, W, H, fp.gains, work, RB / cell);
   // 3. per pixel: neutral highlights, colour matrix, tone, colour, PQ
   // the results go back into R, G, B (each pixel only reads its own values there) - saves memory on 4K frames
   const Yp = R;
@@ -546,7 +616,7 @@ function developFrame(bayer, W0, H0, fp, work = {}) {
   const TT = toneTable(g);
   const W2 = W / 2, H2 = H / 2;
   // dehaze (the Grade panel's Dehaze slider): see dehazeMap below
-  const DH = fp.dehaze > 0 ? dehazeMap(R, G, B, W, H, M, K, 0.85 * fp.dehaze, work) : null;
+  const DH = fp.dehaze > 0 ? dehazeMap(R, G, B, W, H, M, K, 0.85 * fp.dehaze, work, cell) : null;
   const lsum = need('lsum', Float32Array, W2 * H2 * 3); lsum.fill(0);
   let cll = 0, fallSum = 0;
   for (let y = 0; y < H; y++) {
@@ -584,9 +654,21 @@ function developFrame(bayer, W0, H0, fp, work = {}) {
         const it = 1 / t, h = 1 - t;
         // never more than 85 % of a channel taken away: dark areas next to haze keep their colour
         const sr = DH.A[0] * h, sg = DH.A[1] * h, sb = DH.A[2] * h;
+        const R0 = R2, G0 = G2, B0 = B2;
         R2 = (R2 - (R2 > 0 ? Math.min(sr, 0.85 * R2) : 0)) * it;
         G2 = (G2 - (G2 > 0 ? Math.min(sg, 0.85 * G2) : 0)) * it;
         B2 = (B2 - (B2 > 0 ? Math.min(sb, 0.85 * B2) : 0)) * it;
+        // colour: taking the same veil off every channel stretches a pale colour's differences, and the haze measure
+        // can't tell a bright pale object (scrambled eggs, a cream wall, a white plate) from haze: such objects came out
+        // neon. The dehazed colour keeps its hue (and the haze's tint is still removed), but its saturation (distance
+        // from grey relative to brightness) grows at most by a third (+0.02) of what it was. The veil still comes off the
+        // brightness and contrast in full.
+        const Y0 = LUMA[0] * R0 + LUMA[1] * G0 + LUMA[2] * B0, Y1 = LUMA[0] * R2 + LUMA[1] * G2 + LUMA[2] * B2;
+        if (Y0 > 0 && Y1 > 0) {
+          const ar = R0 / Y0 - 1, ag = G0 / Y0 - 1, ab = B0 / Y0 - 1, br = R2 / Y1 - 1, bg = G2 / Y1 - 1, bb = B2 / Y1 - 1;
+          const c0 = Math.sqrt(ar * ar + ag * ag + ab * ab), c1 = Math.sqrt(br * br + bg * bg + bb * bb), cmax = c0 * 1.33 + 0.02;
+          if (c1 > cmax) { const k = cmax / c1; R2 = Y1 * (1 + br * k); G2 = Y1 * (1 + bg * k); B2 = Y1 * (1 + bb * k); }
+        }
       }
       let Y = LUMA[0] * R2 + LUMA[1] * G2 + LUMA[2] * B2;
       if (!(Y > 0)) { R2 = G2 = B2 = Y = 0; }

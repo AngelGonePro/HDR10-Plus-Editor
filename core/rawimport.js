@@ -17,7 +17,7 @@ const log = require('./log');
 const proxy = require('./proxy');
 
 const STAB_VERSION = 3;
-const RAW_VERSION = 7;        // bump when the development changes, so old masters are made again
+const RAW_VERSION = 11;        // bump when the development changes, so old masters are made again
 
 // ---------------------------------------------------------------- worker pool
 class Pool {
@@ -42,7 +42,9 @@ class Pool {
 function poolSize(W, H, want) {
   const per = W * H * 4 * 5 + W * H * 2 * 2 + 64e6;         // float buffers of one frame + bayer + overhead
   const byMem = Math.max(1, Math.floor((os.freemem() * 0.5) / per));
-  const byCpu = Math.max(1, (os.cpus().length || 2) - 1);
+  // half the CPU threads by default (MCRAW_THREADS sets another number): developing keeps going while the computer stays
+  // usable (recording, playback); hyper-threaded cores give little more for this work anyway
+  const byCpu = Math.max(1, Math.floor((os.cpus().length || 2) / 2));
   return Math.max(1, Math.min(want || 64, byCpu, byMem, 16));
 }
 
@@ -173,8 +175,12 @@ async function makeStab(clip, file, dir, st, pool, onProgress) {
 }
 
 // Develops the clip into an HDR10 master. manual: the Grade panel's values; stabilize: from the gyroscope.
+// cell: 1 = full size; 2 / 4 = reduced (each 2x2 / 4x4 sensor cell one pixel, see rawdev's fp.cell): the import's master,
+// for the preview and the Grade panel - 3x / 9x less work than full size. The full-size master is made when an export
+// needs it (ensureFull in clips.js).
 // -> { master, plan, maxCLL, maxFALL, stab: { ok, reason, ... }, ... }
-async function develop(paths, file, dir, { manual = null, settings = {}, stabilize = false, stabSettings = {}, onProgress = () => {} } = {}) {
+async function develop(paths, file, dir, { manual = null, settings = {}, stabilize = false, stabSettings = {}, onProgress = () => {}, cell = 1 } = {}) {
+  const half = cell > 1;
   fs.mkdirSync(dir, { recursive: true });
   const name = path.basename(file);
   const clip = readClip(file);
@@ -194,7 +200,8 @@ async function develop(paths, file, dir, { manual = null, settings = {}, stabili
     const stab = stabilize ? await makeStab(clip, file, dir, st, pool, onProgress) : null;
     // (a Dehaze of 0 leaves the key as it was before the slider existed: no re-development)
     const manKey = { ...man }; if (!(Number(manKey.dehaze) > 0)) delete manKey.dehaze;
-    const master = path.join(dir, `master_${hash({ v: RAW_VERSION, f: fileKey(file), settings, man: manKey, stab: stab && stab.ok ? { st, s: STAB_VERSION } : null })}.mkv`);
+    const { workers: _w, ...look } = settings;   // (the number of threads doesn't change the picture)
+    const master = path.join(dir, `${half ? `half${cell}` : 'master'}_${hash({ v: RAW_VERSION, f: fileKey(file), settings: look, man: manKey, stab: stab && stab.ok ? { st, s: STAB_VERSION } : null })}.mkv`);
     const infoFile = master.replace(/\.mkv$/, '.json');
     const stabOut = stab ? { ok: stab.ok, noData: !!stab.noData, still: !!stab.still, reason: stab.reason || null, outW: stab.outW || null, outH: stab.outH || null,
       fit: stab.cal && Number.isFinite(stab.cal.r2) ? Math.round(stab.cal.r2 * 100) / 100 : null } : null;
@@ -202,9 +209,13 @@ async function develop(paths, file, dir, { manual = null, settings = {}, stabili
       log.info(`${name}: using the developed master ${master}`);
       return { ...JSON.parse(fs.readFileSync(infoFile, 'utf8')), master, plan, stab: stabOut };
     }
-    // remove masters of other grades (they are large)
-    for (const f of fs.readdirSync(dir)) if (/^master_.*\.(mkv|json)$/.test(f) || /^tmp_master/.test(f)) fs.rmSync(path.join(dir, f), { force: true });
-    const r = await render(paths, file, dir, clip, plan, man, pool, master, onProgress, stab && stab.ok ? stab : null);
+    // remove masters of other grades (they are large); a new half-size master (a new grade) also makes the full-size one stale
+    const own = path.basename(master).replace(/\.mkv$/, '');
+    const stale = half ? /^(master|half)_.*\.(mkv|json)$/ : /^master_.*\.(mkv|json)$/;
+    for (const f of fs.readdirSync(dir)) {
+      if (/^tmp_master/.test(f) || (!f.startsWith(own + '.') && stale.test(f))) fs.rmSync(path.join(dir, f), { force: true });
+    }
+    const r = await render(paths, file, dir, clip, plan, man, pool, master, onProgress, stab && stab.ok ? stab : null, cell);
     fs.writeFileSync(infoFile, JSON.stringify(r));
     return { ...r, master, plan, stab: stabOut };
   } finally {
@@ -213,13 +224,23 @@ async function develop(paths, file, dir, { manual = null, settings = {}, stabili
   }
 }
 
-async function render(paths, file, dir, clip, plan, man, pool, master, onProgress, stab = null) {
+async function render(paths, file, dir, clip, plan, man, pool, master, onProgress, stab = null, cell = 1) {
+  const half = cell > 1;
   const name = path.basename(file);
-  const n = clip.metas.length, W = stab ? stab.outW : clip.W, H = stab ? stab.outH : clip.H;
+  const n = clip.metas.length, FW = stab ? stab.outW : clip.W, FH = stab ? stab.outH : clip.H;
+  // (the sizes the worker makes: developFrame's reduced size, or the stabilized crop at that scale)
+  const W = !half ? FW : stab ? Math.round(stab.outW / cell / 2) * 2 : Math.floor(clip.W / (2 * cell)) * 2;
+  const H = !half ? FH : stab ? Math.round(stab.outH / cell / 2) * 2 : Math.floor(clip.H / (2 * cell)) * 2;
   const [fn, fd] = stdRate(clip.fps);
   const tmp = path.join(dir, 'tmp_master.mkv');
-  const threads = Math.max(2, os.cpus().length || 2);
-  const args = ['-hide_banner', '-nostats', '-y', '-f', 'yuv4mpegpipe', '-i', '-', '-c:v', 'ffv1', '-level', '3', '-g', '1', '-slices', '24', '-slicecrc', '0',
+  // (half the CPU for the lossless encoder: the frames are developed at the same time, and the computer stays usable)
+  const threads = Math.max(2, Math.floor((os.cpus().length || 2) / 2));
+  // The frames are tagged as what they are (BT.2020 PQ, limited range) on the INPUT side too: a y4m pipe carries no
+  // colour matrix, and ffmpeg 8 then converts "unknown" (treated as BT.601) to the output's BT.2020 matrix - a hue
+  // shift on every developed frame (scrambled eggs went from golden to lime yellow; the Grade panel's still, which
+  // ffmpeg reads with the right tags, stayed golden). ffmpeg 6 and 7 didn't convert, so this only showed with ffmpeg 8.
+  const args = ['-hide_banner', '-nostats', '-y', '-f', 'yuv4mpegpipe',
+    '-color_primaries', 'bt2020', '-color_trc', 'smpte2084', '-colorspace', 'bt2020nc', '-color_range', 'tv', '-i', '-', '-c:v', 'ffv1', '-level', '3', '-g', '1', '-slices', '24', '-slicecrc', '0',
     '-threads', String(threads), '-pix_fmt', 'yuv420p10le', '-color_primaries', 'bt2020', '-color_trc', 'smpte2084', '-colorspace', 'bt2020nc', '-color_range', 'tv', tmp];
   const { child, done } = proc.start(paths.ffmpeg, args, { stdin: 'pipe' });
   let failed = null;
@@ -234,7 +255,7 @@ async function render(paths, file, dir, clip, plan, man, pool, master, onProgres
   const t0 = Date.now();
   const inflight = new Map();
   const ahead = pool.workers.length * 2;
-  const submit = (i) => inflight.set(i, pool.run({ cmd: 'develop', file, i, fp: grade.frameParams(plan, clip.cam, clip.metas[i], i, man),
+  const submit = (i) => inflight.set(i, pool.run({ cmd: 'develop', file, i, bin: cell, fp: grade.frameParams(plan, clip.cam, clip.metas[i], i, man),
     stab: stab ? { ...stab.tf[i], ow: stab.outW, oh: stab.outH } : null }));
   for (let i = 0; i < Math.min(n, ahead); i++) submit(i);
   try {
@@ -261,7 +282,7 @@ async function render(paths, file, dir, clip, plan, man, pool, master, onProgres
     throw e;
   }
   const secs = (Date.now() - t0) / 1000;
-  log.info(`${name}: developed ${n} frames in ${secs.toFixed(1)} s (${(n / secs).toFixed(1)} frames/s); MaxCLL ${Math.round(cll)}, MaxFALL ${Math.round(fall)} nits`);
+  log.info(`${name}: developed ${n} frames${half ? ` at 1/${cell} size (${W}x${H}, for the preview)` : ''} in ${secs.toFixed(1)} s (${(n / secs).toFixed(1)} frames/s); MaxCLL ${Math.round(cll)}, MaxFALL ${Math.round(fall)} nits`);
   // sound, placed where it was recorded relative to the first frame
   onProgress({ stage: 'Adding the sound and the timing', frac: 1 });
   const au = mcraw.readAudio(clip.h);
@@ -289,7 +310,7 @@ async function render(paths, file, dir, clip, plan, man, pool, master, onProgres
   if (wav) mk.push('--sync', `0:${Math.round(audioOffsetMs)}`, wav);
   await proc.run(paths.mkvmerge, mk, { allowFail: true }).then((r) => { if (r.code > 1) throw new Error(`mkvmerge failed:\n${r.stderrTail}`); });
   for (const f of [tmp, wav, ts]) if (f) fs.rmSync(f, { force: true });
-  return { maxCLL, maxFALL, frames: n, width: W, height: H, sensorW: clip.W, sensorH: clip.H, fps: clip.fps, audioOffsetMs, secs, raw: { version: RAW_VERSION, iso: plan.iso, shots: plan.shots, mid: plan.summary.mid } };
+  return { maxCLL, maxFALL, frames: n, width: FW, height: FH, devW: W, devH: H, cell, sensorW: clip.W, sensorH: clip.H, fps: clip.fps, audioOffsetMs, secs, raw: { version: RAW_VERSION, iso: plan.iso, shots: plan.shots, mid: plan.summary.mid } };
 }
 
 // One developed frame (the Grade panel's live picture), as yuv420p10le buffers.
@@ -303,9 +324,9 @@ async function developStill(file, dir, i, manual, settings = {}) {
   } finally { await pool.close(); mcraw.close(clip.h); }
 }
 
-// The Grade panel's preview: one frame with the given grade, half size, tone-mapped to SDR like the preview video
+// The Grade panel's preview: one frame with the given grade, developed like the clip's preview (reduced size), tone-mapped to SDR like the preview video
 // (same filter chain), written as a PNG. -> { png, ms }
-async function stillPng(paths, file, dir, i, manual, settings, outPng, { w = 0, h = 0, stabilize = false, stabSettings = {} } = {}) {
+async function stillPng(paths, file, dir, i, manual, settings, outPng, { w = 0, h = 0, stabilize = false, stabSettings = {}, cell = 2 } = {}) {
   const t0 = Date.now();
   const clip = readClip(file);
   const pool = new Pool(1);
@@ -321,7 +342,9 @@ async function stillPng(paths, file, dir, i, manual, settings, outPng, { w = 0, 
       const s2 = await makeStab(clip, file, dir, st, pool, () => {});
       if (s2.ok) sb = { ...s2.tf[k], ow: s2.outW, oh: s2.outH };
     }
-    r = await pool.run({ cmd: 'develop', file, i: k, bin: 2, fp: grade.frameParams(plan, clip.cam, clip.metas[k], k, man), stab: sb });
+    // developed exactly like the clip's preview (the same reduced development as its master, the same scaling and
+    // tone mapping): the picture while trying a grade is the picture after Apply
+    r = await pool.run({ cmd: 'develop', file, i: k, bin: cell, fp: grade.frameParams(plan, clip.cam, clip.metas[k], k, man), stab: sb });
   } finally { await pool.close(); mcraw.close(clip.h); }
   // the frame is tagged as HDR10 (a y4m file carries no colour tags), then the preview's own tone mapping
   const vf = ['setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv'];
@@ -353,5 +376,13 @@ function motionInfo(file) {
   try { h = mcraw.open(file); return { gyro: h.motion.gyro.length, ois: h.motion.ois.length, accel: h.motion.accel.length }; } catch (_) { return { gyro: 0, ois: 0, accel: 0 }; } finally { if (h) mcraw.close(h); }
 }
 
+// The reduced development for a preview of this long edge: 4x4 cells while that still gives at least the preview's size
+// (a 4K clip -> 1020 px for a 960 px preview), else 2x2
+function previewCell(file, longEdge) {
+  let h = null;
+  try { h = mcraw.open(file); const m = h.frames && h.frames.length ? readFrameMetaSafe(h) : null; const W = m ? Math.max(m.width, m.height) : 0; return W && W / 4 >= longEdge ? 4 : 2; } catch (_) { return 2; } finally { if (h) mcraw.close(h); }
+}
+function readFrameMetaSafe(h) { try { return mcraw.readFrameMeta(h, 0); } catch (_) { return null; } }
+
 const isRaw = (f) => /\.mcraw$/i.test(f || '');
-module.exports = { develop, developStill, stillPng, readClip, isRaw, motionInfo, RAW_VERSION, Pool };
+module.exports = { develop, developStill, stillPng, readClip, isRaw, motionInfo, previewCell, RAW_VERSION, Pool };

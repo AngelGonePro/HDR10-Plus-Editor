@@ -34,6 +34,9 @@ function lineSplitter(cb) {
   };
 }
 
+let lowPriority = false;
+function setLowPriority(on) { lowPriority = !!on; }
+
 function start(bin, args, opts = {}) {
   checkCancel();
   log.cmd(bin, args);
@@ -43,6 +46,8 @@ function start(bin, args, opts = {}) {
     stdio: [opts.stdin || 'ignore', opts.stdout || 'pipe', 'pipe'],
   });
   active.add(child);
+  // below-normal priority (setting LOW_PRIORITY, on by default): recording, games and the rest of the computer come first
+  if (lowPriority && child.pid) { try { require('os').setPriority(child.pid, require('os').constants.priority.PRIORITY_BELOW_NORMAL); } catch (_) { /* not allowed: normal */ } }
   if (opts.onStart) opts.onStart(child);
   const tail = [];
   child.stderr.on('data', lineSplitter((line) => {
@@ -132,4 +137,4 @@ async function pipe(a, b, optsA = {}, optsB = {}) {
   return { a: ra.value, b: rb.value, stdout: Buffer.concat(outChunks).toString('utf8') };
 }
 
-module.exports = { start, run, capture, pipe, cancelAll, resetCancel, checkCancel, CancelledError, active };
+module.exports = { start, run, capture, pipe, cancelAll, resetCancel, checkCancel, CancelledError, active, setLowPriority };
