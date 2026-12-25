@@ -49,6 +49,12 @@ function loadPaths() {
   log.init(paths.workDir);
   log.info(`Settings file: ${config.ENV_PATH}`);
   log.info(`Tools: ffmpeg=${paths.ffmpeg} ffprobe=${paths.ffprobe} nvencc=${paths.nvencc} hdr10plus_tool=${paths.hdr10plus} mkvmerge=${paths.mkvmerge} hwaccel=${paths.hwaccel}`);
+  // below-normal priority for the heavy work (setting LOW_PRIORITY): this process runs the RAW development threads, and
+  // the tools it starts (ffmpeg, NVEncC) get it too. The window (its own process) stays at normal priority.
+  const low = config.load().LOW_PRIORITY !== 'off';
+  proc.setLowPriority(low);
+  try { require('os').setPriority(process.pid, low ? require('os').constants.priority.PRIORITY_BELOW_NORMAL : require('os').constants.priority.PRIORITY_NORMAL); } catch (e) { log.warn(`Priority not changed: ${e.message}`); }
+  log.info(`Work priority: ${low ? 'below normal' : 'normal'}; RAW development threads: ${Number(config.load().MCRAW_THREADS) > 0 ? config.load().MCRAW_THREADS : `half the CPU (${Math.max(1, Math.floor(require('os').cpus().length / 2))})`}`);
 }
 
 function send(ch, data) { if (win && !win.isDestroyed()) win.webContents.send(ch, data); }
@@ -219,6 +225,17 @@ ipcMain.handle('dialog:saveExport', async (_e, { defaultName, container }) => {
   return r.canceled ? null : r.filePath;
 });
 
+// RAW clips are developed at half size when they are loaded (the preview); an export needs them at full size: developed
+// here first, once (kept until the grade changes)
+async function ensureFullMasters(project, report) {
+  const raws = [...new Set(project.clips.map((pc) => pc.file))].map((f) => clipStore.get(f)).filter((c) => c && c.info && c.info.half);
+  for (let k = 0; k < raws.length; k++) {
+    const c = raws[k];
+    log.info(`${path.basename(c.file)}: developing at full size for the export`);
+    await clips.ensureFull(paths, c, (p) => report({ stage: `Developing RAW clip ${k + 1} of ${raws.length} at full size (${path.basename(c.file)}): ${p.stage || ''}`, overall: (k + (p.frac || 0)) / raws.length }));
+  }
+}
+
 // the renderer's project -> the clips the export works on
 function fullProject(project) {
   return {
@@ -231,6 +248,7 @@ function fullProject(project) {
 }
 
 ipcMain.handle('export:run', async (_e, { project, settings, outPath }) => {
+  await ensureFullMasters(project, (p) => send('export:progress', p));
   const full = fullProject(project);
   // remember the export choices as the new defaults
   config.save({
@@ -241,7 +259,7 @@ ipcMain.handle('export:run', async (_e, { project, settings, outPath }) => {
     HDR10PLUS_KEEP: settings.h10Keep === false ? 'off' : 'on', HDR10PLUS_GENERATE: settings.h10Generate ? 'on' : 'off',
   });
   paths = config.resolved();
-  const s = { ...settings, nvenccPreset: config.load().NVENCC_PRESET, audioKbps: Number(config.load().AUDIO_BITRATE_KBPS) || 0, dvMeasureStep: Number(config.load().DV_MEASURE_STEP) || 1 };
+  const s = { ...settings, nvenccPreset: config.load().NVENCC_PRESET, audioKbps: Number(config.load().AUDIO_BITRATE_KBPS) || 0, dvMeasureStep: Number(config.load().DV_MEASURE_STEP) || 1, tenBit: config.load().EXPORT_10BIT !== 'off', deband: config.load().DEBAND, cleanup: config.load().CLEANUP };
   return exportProject(paths, full, s, outPath, (p) => send('export:progress', p));
 });
 ipcMain.handle('export:cancel', () => { proc.cancelAll(); return true; });
@@ -302,8 +320,9 @@ async function makeTransitionPreview({ project, settings }) {
   const s = {
     ...s0, outHeight: custom ? -1 : 720, outW: custom ? ev(s0.outW * k) : 0, outH: custom ? ev(s0.outH * k) : 0,
     container: 'mp4', bitrateMode: 'fixed', bitrateKbps: 8000, dvGenerate: false, h10Generate: false, h10Keep: false,
-    nvenccPreset: config.load().NVENCC_PRESET, audioKbps: 160, dvMeasureStep: 4,
+    nvenccPreset: config.load().NVENCC_PRESET, audioKbps: 160, dvMeasureStep: 4, tenBit: config.load().EXPORT_10BIT !== 'off', deband: config.load().DEBAND, cleanup: config.load().CLEANUP,
   };
+  await ensureFullMasters(project, (p) => send('transition:progress', p));
   const full = fullProject(project);
   const key = require('crypto').createHash('sha1').update(JSON.stringify({ v: 1, project, s: { ...s, nvenccPreset: undefined }, mt: full.clips.map((c) => c.info.path + ':' + (c.cache || '')) })).digest('hex').slice(0, 16);
   const dir = path.join(paths.workDir, 'transitions');
